@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Link, useLocation } from "wouter";
 import { useMutation } from "@tanstack/react-query";
 import SEO from "@/components/SEO";
@@ -54,6 +54,29 @@ export default function RegisterPage() {
     { code: "+52", name: "Mexico", flag: "🇲🇽" },
     { code: "+31", name: "Netherlands", flag: "🇳🇱" },
   ];
+
+  // Handle OAuth errors from URL parameters
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const error = params.get("error");
+    if (error) {
+      let errorMessage = "Authentication failed. Please try again.";
+      if (error === "google_auth_failed") {
+        errorMessage = "Google authentication failed. Please try again or use email/phone registration.";
+      } else if (error === "facebook_auth_failed") {
+        errorMessage = "Facebook authentication failed. Please try again or use email/phone registration.";
+      }
+      
+      toast({
+        title: "Authentication Error",
+        description: errorMessage,
+        variant: "destructive",
+      });
+      
+      // Clean up the URL by removing the error parameter
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+  }, []);
 
   const registerMutation = useMutation({
     mutationFn: async (data: { firstName: string; lastName: string; email?: string; phone?: string; password: string }) => {
@@ -153,9 +176,9 @@ export default function RegisterPage() {
       <SEO
         title="Create Account"
         description="Create your A2Z BOOKSHOP account. Join our community of book lovers and enjoy exclusive benefits, personalized recommendations, and more."
-        keywords="register, sign up, create account, new account"
         url="https://a2zbookshop.com/register"
         type="website"
+        noindex
       />
       <div className="fixed inset-0 bg-gradient-to-br from-primary-aqua/10 via-blue-50/50 to-purple-100/30 backdrop-blur-md z-50 overflow-y-auto">
         <div className="min-h-screen flex items-center justify-center p-2 sm:p-4 md:p-6">
@@ -191,8 +214,8 @@ export default function RegisterPage() {
                 </div>
 
                 <div className="relative">
-                  <div className="inline-flex items-center justify-center w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-white/20 backdrop-blur-sm mb-2 sm:mb-4 shadow-lg">
-                    <User className="h-6 w-6 sm:h-8 sm:w-8 text-white drop-shadow-lg" />
+                  <div className="inline-flex items-center justify-center w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-white backdrop-blur-sm mb-2 sm:mb-4 shadow-lg overflow-hidden">
+                    <img src="/favicon.jpeg" alt="A2Z Bookshop Logo" className="w-full h-full object-contain" />
                   </div>
                   <CardTitle className="text-2xl sm:text-4xl font-extrabold text-white drop-shadow-lg">
                     Join Us Today!
@@ -204,7 +227,7 @@ export default function RegisterPage() {
               </CardHeader>
               <CardContent className="p-4 sm:p-8">
                 <Tabs value={registrationType} onValueChange={setRegistrationType} className="w-full">
-                  <TabsList className="grid w-full grid-cols-2 mb-4 sm:mb-4 bg-gray-100 p-1 rounded-full">
+                  <TabsList className="grid w-full grid-cols-2 mb-8 sm:mb-4 bg-gray-100 p-1 rounded-full">
                     <TabsTrigger value="email" className="flex items-center gap-2  data-[state=active]:bg-white data-[state=active]:shadow-md transition-all rounded-full">
                       <Mail className="h-4 w-4" />
                       <span className="font-semibold">Email</span>
@@ -215,7 +238,7 @@ export default function RegisterPage() {
                     </TabsTrigger>
                   </TabsList>
 
-                  <TabsContent value="email" className="space-y-4 sm:space-y-5">
+                  <TabsContent value="email" className="mt-16 sm:mt-0 space-y-4 sm:space-y-5">
                     <form onSubmit={handleEmailSubmit} className="space-y-4 sm:space-y-5">
                       <div className="grid grid-cols-2 gap-4">
                         <div className="space-y-0">
@@ -330,7 +353,7 @@ export default function RegisterPage() {
                     </form>
                   </TabsContent>
 
-                  <TabsContent value="phone" className="space-y-4 sm:space-y-5">
+                  <TabsContent value="phone" className="mt-16 sm:mt-0 space-y-4 sm:space-y-5">
                     <form onSubmit={handlePhoneSubmit} className="space-y-4 sm:space-y-5">
                       <div className="grid grid-cols-2 gap-4">
                         <div className="space-y-0">
@@ -459,6 +482,50 @@ export default function RegisterPage() {
                     </form>
                   </TabsContent>
                 </Tabs>
+
+                {/* OAuth Registration Buttons */}
+                <div className="mt-6 sm:mt-8 space-y-3">
+                  <div className="relative">
+                    <div className="absolute inset-0 flex items-center">
+                      <span className="w-full border-t-2 border-gray-200"></span>
+                    </div>
+                    <div className="relative flex justify-center text-xs uppercase">
+                      <span className="bg-white px-3 text-gray-500 font-semibold">Or sign up with</span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="w-full h-11 border-2 border-gray-200 hover:border-red-500 hover:bg-red-50 rounded-xl transition-all font-semibold text-gray-700 hover:text-red-600"
+                      onClick={() => {
+                        window.location.href = "/api/auth/google?redirect=/";
+                      }}
+                    >
+                      <svg className="w-5 h-5 mr-2" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+                        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+                      </svg>
+                      Google
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="w-full h-11 border-2 border-gray-200 hover:border-blue-600 hover:bg-blue-50 rounded-xl transition-all font-semibold text-gray-700 hover:text-blue-600"
+                      onClick={() => {
+                        window.location.href = "/api/auth/facebook?redirect=/";
+                      }}
+                    >
+                      <svg className="w-5 h-5 mr-2" fill="#1877F2" viewBox="0 0 24 24">
+                        <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z"/>
+                      </svg>
+                      Facebook
+                    </Button>
+                  </div>
+                </div>
 
                 <div className="mt-6 sm:mt-8 space-y-3 sm:space-y-4">
                   <div className="relative">

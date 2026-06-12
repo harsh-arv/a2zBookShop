@@ -5,7 +5,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Filter, X } from 'lucide-react';
-import { Category } from '@/types';
+import { Category, SubCategory } from '@/types';
 
 interface FiltersSidebarProps {
   // Visibility
@@ -16,6 +16,11 @@ interface FiltersSidebarProps {
   categories: Category[];
   selectedCategories: string[];
   onCategoryChange: (categoryId: string, checked: boolean) => void;
+
+  // Subcategories
+  subcategories?: SubCategory[];
+  selectedSubCategories?: string[];
+  onSubCategoryChange?: (subCategoryId: string, checked: boolean) => void;
 
   // Price Range
   minPrice: string;
@@ -41,6 +46,9 @@ export default function FiltersSidebar({
   categories,
   selectedCategories,
   onCategoryChange,
+  subcategories = [],
+  selectedSubCategories = [],
+  onSubCategoryChange,
   minPrice,
   maxPrice,
   onMinPriceChange,
@@ -53,6 +61,7 @@ export default function FiltersSidebar({
 }: FiltersSidebarProps) {
   // Local state for temporary filter values
   const [tempSelectedCategories, setTempSelectedCategories] = useState<string[]>(selectedCategories);
+  const [tempSelectedSubCategories, setTempSelectedSubCategories] = useState<string[]>(selectedSubCategories);
   const [tempSelectedConditions, setTempSelectedConditions] = useState<string[]>(selectedConditions);
   const [tempMinPrice, setTempMinPrice] = useState(minPrice);
   const [tempMaxPrice, setTempMaxPrice] = useState(maxPrice);
@@ -60,16 +69,27 @@ export default function FiltersSidebar({
   // Sync with parent state when filters change externally
   useEffect(() => {
     setTempSelectedCategories(selectedCategories);
+    setTempSelectedSubCategories(selectedSubCategories);
     setTempSelectedConditions(selectedConditions);
     setTempMinPrice(minPrice);
     setTempMaxPrice(maxPrice);
-  }, [selectedCategories, selectedConditions, minPrice, maxPrice]);
+  }, [selectedCategories, selectedSubCategories, selectedConditions, minPrice, maxPrice]);
 
   const handleTempCategoryChange = (categoryId: string, checked: boolean) => {
+    // Changing category clears subcategory selection
+    setTempSelectedSubCategories([]);
     setTempSelectedCategories(prev =>
       checked
         ? [...prev, categoryId]
         : prev.filter(id => id !== categoryId)
+    );
+  };
+
+  const handleTempSubCategoryChange = (subCategoryId: string, checked: boolean) => {
+    setTempSelectedSubCategories(prev =>
+      checked
+        ? [subCategoryId]
+        : prev.filter(id => id !== subCategoryId)
     );
   };
 
@@ -94,6 +114,15 @@ export default function FiltersSidebar({
       }
     });
 
+    if (onSubCategoryChange) {
+      tempSelectedSubCategories.forEach(subId => {
+        if (!selectedSubCategories.includes(subId)) onSubCategoryChange(subId, true);
+      });
+      selectedSubCategories.forEach(subId => {
+        if (!tempSelectedSubCategories.includes(subId)) onSubCategoryChange(subId, false);
+      });
+    }
+
     tempSelectedConditions.forEach((cond, index) => {
       if (index === 0 || !selectedConditions.includes(cond)) {
         onConditionChange(cond, true);
@@ -114,6 +143,7 @@ export default function FiltersSidebar({
 
   const handleClearFilters = () => {
     setTempSelectedCategories([]);
+    setTempSelectedSubCategories([]);
     setTempSelectedConditions([]);
     setTempMinPrice('');
     setTempMaxPrice('');
@@ -178,6 +208,33 @@ export default function FiltersSidebar({
                         className="text-sm text-gray-700 dark:text-gray-200 cursor-pointer group-hover:text-primary-aqua"
                       >
                         {category.name}
+                      </Label>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Subcategories — only shown when a category is selected and subcategories are available */}
+            {subcategories.length > 0 && (
+              <div>
+                <Label className="text-lg font-semibold mb-2 block text-primary-aqua">Subcategory</Label>
+                <div className="space-y-1 pr-2 custom-scrollbar">
+                  {subcategories.map((sub) => (
+                    <div key={sub.id} className="flex items-center space-x-2 group hover:bg-primary-aqua/5 rounded-lg px-2 py-1 transition-colors">
+                      <Checkbox
+                        id={`subcategory-${sub.id}`}
+                        checked={tempSelectedSubCategories.includes(sub.id.toString())}
+                        onCheckedChange={(checked) =>
+                          handleTempSubCategoryChange(sub.id.toString(), checked as boolean)
+                        }
+                        className="accent-primary-aqua focus:ring-2 focus:ring-primary-aqua rounded-full"
+                      />
+                      <Label
+                        htmlFor={`subcategory-${sub.id}`}
+                        className="text-sm text-gray-700 dark:text-gray-200 cursor-pointer group-hover:text-primary-aqua"
+                      >
+                        {sub.name}
                       </Label>
                     </div>
                   ))}

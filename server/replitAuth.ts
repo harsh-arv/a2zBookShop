@@ -6,7 +6,9 @@ import session from "express-session";
 import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
+import pg from "pg";
 import { storage } from "./storage";
+import { getDatabaseUrl } from "./db";
 
 // Replit authentication is optional for local development
 const isReplitEnvironment = !!process.env.REPLIT_DOMAINS;
@@ -28,23 +30,33 @@ const getOidcConfig = memoize(
 export function getSession() {
   const sessionTtl = 7 * 24 * 60 * 60 * 1000; // 1 week
   const pgStore = connectPg(session);
+  const pool = new pg.Pool({
+    connectionString: getDatabaseUrl(),
+    max: 3,
+    idleTimeoutMillis: 10000,  // release idle connections before Neon drops them
+    connectionTimeoutMillis: 5000,
+  });
+  pool.on("error", (err) => {
+    // Prevent unhandled error crash on ECONNRESET from Neon idle timeouts
+    console.warn("[session-pool] idle connection error (ignored):", err.message);
+  });
   const sessionStore = new pgStore({
-    conString: process.env.DATABASE_URL,
+    pool,
     createTableIfMissing: false,
-    ttl: sessionTtl,
+    ttl: sessionTtl / 1000,
     tableName: "sessions",
   });
   return session({
     secret: process.env.SESSION_SECRET!,
     store: sessionStore,
-    resave: true,
+    resave: false,
     saveUninitialized: false,
     name: 'connect.sid',
     cookie: {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       maxAge: sessionTtl,
-      sameSite: process.env.NODE_ENV === "production" ? "strict" : "lax",
+      sameSite: "lax",
       path: '/',
     },
   });
@@ -124,7 +136,6 @@ export async function setupAuth(app: Express) {
 
   app.get("/api/callback", (req, res, next) => {
     passport.authenticate(`replitauth:${req.hostname}`, {
-      successReturnToOrRedirect: "/",
       failureRedirect: "/api/login",
     })(req, res, async () => {
       // Transfer guest cart items after successful Replit login
@@ -147,7 +158,11 @@ export async function setupAuth(app: Express) {
           }
         }
       }
-      next();
+      // Save session before redirecting so the next request finds the user
+      req.session.save((err) => {
+        if (err) console.error('Session save error after Replit login:', err);
+        res.redirect("/");
+      });
     });
   });
 

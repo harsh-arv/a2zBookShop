@@ -37,7 +37,8 @@ export const users = pgTable("users", {
   role: varchar("role").default("customer"), // customer, admin
   passwordHash: varchar("password_hash"), // For email-based authentication
   isEmailVerified: boolean("is_email_verified").default(false),
-  authProvider: varchar("auth_provider").default("email"), // email, phone, replit
+  authProvider: varchar("auth_provider").default("email"), // email, phone, replit, google, facebook
+  oauthProviderId: varchar("oauth_provider_id"), // OAuth provider's user ID (e.g., Google ID, Facebook ID)
   resetToken: varchar("reset_token"),
   resetTokenExpiry: timestamp("reset_token_expiry"),
   createdAt: timestamp("created_at").defaultNow(),
@@ -67,6 +68,17 @@ export const categories = pgTable("categories", {
   sort_order: integer("sort_order")
 });
 
+// Subcategories table (children of a category)
+export const subcategories = pgTable("subcategories", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  slug: varchar("slug", { length: 100 }).notNull().unique(),
+  description: text("description"),
+  categoryId: integer("category_id").notNull().references(() => categories.id, { onDelete: "cascade" }),
+  sort_order: integer("sort_order"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
 // Books table
 export const books = pgTable("books", {
   id: serial("id").primaryKey(),
@@ -74,10 +86,13 @@ export const books = pgTable("books", {
   author: varchar("author", { length: 300 }).notNull(),
   isbn: varchar("isbn", { length: 20 }),
   categoryId: integer("category_id").references(() => categories.id),
+  subCategoryId: integer("sub_category_id").references(() => subcategories.id, { onDelete: "set null" }),
   description: text("description"),
   condition: varchar("condition", { length: 50 }).notNull(), // New, Like New, Very Good, Good, Fair
   binding: varchar("binding", { length: 50 }).default("No Binding"), // Softcover, Hardcover, No Binding
   price: decimal("price", { precision: 10, scale: 2 }).notNull(),
+  costPrice: decimal("cost_price", { precision: 10, scale: 2 }),
+  isHidden: boolean("is_hidden").default(false),
   stock: integer("stock").default(0),
   imageUrl: varchar("image_url", { length: 500 }),
   imageUrl2: varchar("image_url_2", { length: 500 }),
@@ -98,9 +113,17 @@ export const books = pgTable("books", {
   updatedAt: timestamp("updated_at").defaultNow(),
 });
 
+export const bookCategories = pgTable("book_categories", {
+  bookId: integer("book_id").notNull().references(() => books.id, { onDelete: "cascade" }),
+  categoryId: integer("category_id").notNull().references(() => categories.id, { onDelete: "cascade" }),
+}, (table) => [
+  unique().on(table.bookId, table.categoryId),
+]);
+
 // Orders table
 export const orders = pgTable("orders", {
   id: serial("id").primaryKey(),
+  orderNumber: varchar("order_number", { length: 50 }).unique(), // e.g. BB-20260419-000042
   userId: varchar("user_id").references(() => users.id),
   customerEmail: varchar("customer_email").notNull(),
   customerName: varchar("customer_name").notNull(),
@@ -297,6 +320,13 @@ export const usersRelations = relations(users, ({ many }) => ({
 
 export const categoriesRelations = relations(categories, ({ many }) => ({
   books: many(books),
+  bookCategories: many(bookCategories),
+  subcategories: many(subcategories),
+}));
+
+export const subcategoriesRelations = relations(subcategories, ({ one, many }) => ({
+  category: one(categories, { fields: [subcategories.categoryId], references: [categories.id] }),
+  books: many(books),
 }));
 
 export const booksRelations = relations(books, ({ one, many }) => ({
@@ -304,8 +334,18 @@ export const booksRelations = relations(books, ({ one, many }) => ({
     fields: [books.categoryId],
     references: [categories.id],
   }),
+  subCategory: one(subcategories, {
+    fields: [books.subCategoryId],
+    references: [subcategories.id],
+  }),
+  bookCategories: many(bookCategories),
   orderItems: many(orderItems),
   cartItems: many(cartItems),
+}));
+
+export const bookCategoriesRelations = relations(bookCategories, ({ one }) => ({
+  book: one(books, { fields: [bookCategories.bookId], references: [books.id] }),
+  category: one(categories, { fields: [bookCategories.categoryId], references: [categories.id] }),
 }));
 
 export const ordersRelations = relations(orders, ({ one, many }) => ({
@@ -399,6 +439,13 @@ export const insertCategorySchema = createInsertSchema(categories).omit({
 });
 export type InsertCategory = z.infer<typeof insertCategorySchema>;
 
+export type SubCategory = typeof subcategories.$inferSelect;
+export const insertSubCategorySchema = createInsertSchema(subcategories).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertSubCategory = z.infer<typeof insertSubCategorySchema>;
+
 export type Book = typeof books.$inferSelect;
 export const insertBookSchema = createInsertSchema(books).omit({
   id: true,
@@ -406,6 +453,9 @@ export const insertBookSchema = createInsertSchema(books).omit({
   updatedAt: true,
 });
 export type InsertBook = z.infer<typeof insertBookSchema>;
+
+export type BookCategory = typeof bookCategories.$inferSelect;
+export type InsertBookCategory = typeof bookCategories.$inferInsert;
 
 export type Order = typeof orders.$inferSelect;
 export const insertOrderSchema = createInsertSchema(orders).omit({
@@ -497,7 +547,7 @@ export type InsertBookRequest = z.infer<typeof insertBookRequestSchema>;
 export const giftCategories = pgTable("gift_categories", {
   id: serial("id").primaryKey(),
   name: varchar("name", { length: 255 }).notNull(),
-  type: varchar("type", { length: 50 }).notNull(), // 'novel' | 'notebook'
+  type: varchar("type", { length: 50 }).notNull(), // flexible type field - admin can enter any value (e.g., 'novel', 'notebook', 'bookmark', 'tote_bag', 'custom_gift', etc.)
   description: text("description"),
   imageUrl: text("image_url"),
   imageUrl2: text("image_url_2"),
@@ -511,23 +561,24 @@ export const giftCategories = pgTable("gift_categories", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
-// Gift Items Management
-export const giftItems = pgTable("gift_items", {
-  id: serial("id").primaryKey(),
-  categoryId: integer("category_id").references(() => giftCategories.id).notNull(),
-  name: varchar("name", { length: 255 }).notNull(),
-  type: varchar("type", { length: 50 }).notNull(), // 'novel' | 'notebook'
-  description: text("description"),
-  imageUrl: varchar("image_url", { length: 500 }),
-  imageUrl2: varchar("image_url_2", { length: 500 }),
-  imageUrl3: varchar("image_url_3", { length: 500 }),
-  price: decimal("price", { precision: 10, scale: 2 }),
-  isbn: varchar("isbn", { length: 20 }),
-  isActive: boolean("is_active").notNull().default(true),
-  sortOrder: integer("sort_order").notNull().default(0),
-  createdAt: timestamp("created_at").notNull().defaultNow(),
-  updatedAt: timestamp("updated_at").notNull().defaultNow(),
-});
+// Gift Items Management - DEPRECATED: Gift Categories are now used directly as products
+// Kept for reference only - can be removed after migration
+// export const giftItems = pgTable("gift_items", {
+//   id: serial("id").primaryKey(),
+//   categoryId: integer("category_id").references(() => giftCategories.id).notNull(),
+//   name: varchar("name", { length: 255 }).notNull(),
+//   type: varchar("type", { length: 50 }).notNull(), // 'novel' | 'notebook'
+//   description: text("description"),
+//   imageUrl: varchar("image_url", { length: 500 }),
+//   imageUrl2: varchar("image_url_2", { length: 500 }),
+//   imageUrl3: varchar("image_url_3", { length: 500 }),
+//   price: decimal("price", { precision: 10, scale: 2 }),
+//   isbn: varchar("isbn", { length: 20 }),
+//   isActive: boolean("is_active").notNull().default(true),
+//   sortOrder: integer("sort_order").notNull().default(0),
+//   createdAt: timestamp("created_at").notNull().defaultNow(),
+//   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+// });
 
 // Gift Cart table: tracks gifts added by users, links to user and gift category
 export const giftCart = pgTable("gift_cart", {
@@ -573,10 +624,10 @@ export const insertGiftCategorySchema = createInsertSchema(giftCategories).exten
 export type InsertGiftCategory = z.infer<typeof insertGiftCategorySchema>;
 export type GiftCategory = typeof giftCategories.$inferSelect;
 
-// Gift Items schemas
-export const insertGiftItemSchema = createInsertSchema(giftItems);
-export type InsertGiftItem = z.infer<typeof insertGiftItemSchema>;
-export type GiftItem = typeof giftItems.$inferSelect;
+// Gift Items schemas - DEPRECATED
+// export const insertGiftItemSchema = createInsertSchema(giftItems);
+// export type InsertGiftItem = z.infer<typeof insertGiftItemSchema>;
+// export type GiftItem = typeof giftItems.$inferSelect;
 
 // Homepage Content schemas
 export const insertHomepageContentSchema = createInsertSchema(homepageContent);
@@ -633,6 +684,7 @@ export type InsertCouponUsage = z.infer<typeof insertCouponUsageSchema>;
 export const banners = pgTable("banners", {
   id: serial("id").primaryKey(),
   image_urls: text("image_urls").array().notNull(),
+  link_urls: text("link_urls").array(),
   page_type: varchar("page_type", { length: 50 }).notNull(),
   is_active: boolean("is_active").default(true),
   created_at: timestamp("created_at").defaultNow(),
@@ -644,3 +696,182 @@ export const insertBannerSchemaDrizzle = createInsertSchema(banners).omit({
 });
 export type InsertBanner = typeof banners.$inferInsert;
 export type Banner = typeof banners.$inferSelect;
+
+// Audit Logs table for tracking all database changes
+export const auditLogs = pgTable("audit_logs", {
+  id: serial("id").primaryKey(),
+  tableName: varchar("table_name", { length: 100 }).notNull(),
+  recordId: varchar("record_id", { length: 100 }).notNull(),
+  action: varchar("action", { length: 20 }).notNull(), // CREATE, UPDATE, DELETE, RESTORE
+  userId: varchar("user_id"),
+  adminId: integer("admin_id").references(() => admins.id),
+  oldData: text("old_data"), // JSON string of data before change
+  newData: text("new_data"), // JSON string of data after change
+  ipAddress: varchar("ip_address", { length: 45 }),
+  userAgent: text("user_agent"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  index("idx_audit_table_record").on(table.tableName, table.recordId),
+  index("idx_audit_action").on(table.action),
+  index("idx_audit_created_at").on(table.createdAt),
+  index("idx_audit_admin").on(table.adminId),
+  index("idx_audit_user").on(table.userId),
+]);
+
+export type AuditLog = typeof auditLogs.$inferSelect;
+export const insertAuditLogSchema = createInsertSchema(auditLogs).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertAuditLog = z.infer<typeof insertAuditLogSchema>;
+// Analytics tables for visitor tracking
+export const analyticsPageViews = pgTable("analytics_page_views", {
+  id: serial("id").primaryKey(),
+  sessionId: varchar("session_id", { length: 255 }).notNull(),
+  userId: varchar("user_id").references(() => users.id), // null for anonymous users
+  pagePath: varchar("page_path", { length: 500 }).notNull(),
+  pageTitle: varchar("page_title", { length: 500 }),
+  referrer: varchar("referrer", { length: 500 }),
+  userAgent: text("user_agent"),
+  ipAddress: varchar("ip_address", { length: 50 }),
+  country: varchar("country", { length: 100 }),
+  city: varchar("city", { length: 100 }),
+  deviceType: varchar("device_type", { length: 50 }), // desktop, mobile, tablet
+  browser: varchar("browser", { length: 100 }),
+  os: varchar("os", { length: 100 }),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  index("idx_page_views_session").on(table.sessionId),
+  index("idx_page_views_path").on(table.pagePath),
+  index("idx_page_views_created").on(table.createdAt),
+]);
+
+export const analyticsSessions = pgTable("analytics_sessions", {
+  id: serial("id").primaryKey(),
+  sessionId: varchar("session_id", { length: 255 }).unique().notNull(),
+  userId: varchar("user_id").references(() => users.id),
+  firstVisit: timestamp("first_visit").defaultNow(),
+  lastActivity: timestamp("last_activity").defaultNow(),
+  pageViewCount: integer("page_view_count").default(0),
+  country: varchar("country", { length: 100 }),
+  city: varchar("city", { length: 100 }),
+  deviceType: varchar("device_type", { length: 50 }),
+  browser: varchar("browser", { length: 100 }),
+  os: varchar("os", { length: 100 }),
+  ipAddress: varchar("ip_address", { length: 50 }),
+  userAgent: text("user_agent"),
+  isBot: boolean("is_bot").default(false),
+  landingPage: varchar("landing_page", { length: 500 }),
+  referrer: varchar("referrer", { length: 500 }),
+  utmSource: varchar("utm_source", { length: 100 }),
+  utmMedium: varchar("utm_medium", { length: 100 }),
+  utmCampaign: varchar("utm_campaign", { length: 100 }),
+}, (table) => [
+  index("idx_sessions_id").on(table.sessionId),
+  index("idx_sessions_first_visit").on(table.firstVisit),
+]);
+
+export const analyticsDailyStats = pgTable("analytics_daily_stats", {
+  id: serial("id").primaryKey(),
+  date: timestamp("date").notNull(),
+  totalVisitors: integer("total_visitors").default(0),
+  newVisitors: integer("new_visitors").default(0),
+  returningVisitors: integer("returning_visitors").default(0),
+  totalPageViews: integer("total_page_views").default(0),
+  totalSessions: integer("total_sessions").default(0),
+  averageSessionDuration: integer("average_session_duration").default(0), // in seconds
+  bounceRate: decimal("bounce_rate", { precision: 5, scale: 2 }).default("0"), // percentage
+  topPages: jsonb("top_pages"), // [{path, views}]
+  topCountries: jsonb("top_countries"), // [{country, count}]
+  deviceBreakdown: jsonb("device_breakdown"), // {desktop, mobile, tablet}
+  browserBreakdown: jsonb("browser_breakdown"), // {chrome, firefox, safari, etc}
+}, (table) => [
+  index("idx_daily_stats_date").on(table.date),
+]);
+
+export const analyticsEvents = pgTable("analytics_events", {
+  id: serial("id").primaryKey(),
+  sessionId: varchar("session_id", { length: 255 }).notNull(),
+  userId: varchar("user_id").references(() => users.id),
+  eventType: varchar("event_type", { length: 100 }).notNull(), // add_to_cart, wishlist_add, checkout_start, purchase, etc
+  eventCategory: varchar("event_category", { length: 100 }), // ecommerce, engagement, navigation
+  eventData: jsonb("event_data"), // Additional event metadata
+  pagePath: varchar("page_path", { length: 500 }),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  index("idx_events_session").on(table.sessionId),
+  index("idx_events_type").on(table.eventType),
+  index("idx_events_created").on(table.createdAt),
+]);
+
+// Analytics schemas
+export const insertPageViewSchema = createInsertSchema(analyticsPageViews).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertPageView = z.infer<typeof insertPageViewSchema>;
+export type AnalyticsPageView = typeof analyticsPageViews.$inferSelect;
+
+export const insertSessionSchema = createInsertSchema(analyticsSessions).omit({
+  id: true,
+  firstVisit: true,
+  lastActivity: true,
+  pageViewCount: true,
+});
+export type InsertSession = z.infer<typeof insertSessionSchema>;
+export type AnalyticsSession = typeof analyticsSessions.$inferSelect;
+
+export const insertDailyStatsSchema = createInsertSchema(analyticsDailyStats).omit({
+  id: true,
+});
+export type InsertDailyStats = z.infer<typeof insertDailyStatsSchema>;
+export type AnalyticsDailyStats = typeof analyticsDailyStats.$inferSelect;
+
+export const insertEventSchema = createInsertSchema(analyticsEvents).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertEvent = z.infer<typeof insertEventSchema>;
+export type AnalyticsEvent = typeof analyticsEvents.$inferSelect;
+
+// Security Events table - tracks suspicious activity and blocked requests
+export const securityEvents = pgTable("security_events", {
+  id: serial("id").primaryKey(),
+  ip: varchar("ip", { length: 100 }).notNull(),
+  path: varchar("path", { length: 500 }).notNull(),
+  userAgent: text("user_agent"),
+  eventType: varchar("event_type", { length: 100 }).notNull(), // BLOCKED_IP, SENSITIVE_FILE_ACCESS, RATE_LIMIT_EXCEEDED, AUTO_BLOCKED
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  index("idx_security_events_ip").on(table.ip),
+  index("idx_security_events_type").on(table.eventType),
+  index("idx_security_events_created").on(table.createdAt),
+]);
+
+export const insertSecurityEventSchema = createInsertSchema(securityEvents).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertSecurityEvent = z.infer<typeof insertSecurityEventSchema>;
+export type SecurityEvent = typeof securityEvents.$inferSelect;
+
+// Blocked IPs table - persistent IP blocking with expiration support
+export const blockedIps = pgTable("blocked_ips", {
+  ip: varchar("ip", { length: 100 }).primaryKey(),
+  reason: text("reason").notNull(),
+  blockedAt: timestamp("blocked_at").defaultNow(),
+  blockedUntil: timestamp("blocked_until"), // NULL = permanent block
+  autoBlocked: boolean("auto_blocked").default(false),
+  attackCount: integer("attack_count").default(0),
+  lastAttempt: timestamp("last_attempt"),
+}, (table) => [
+  index("idx_blocked_ips_blocked_until").on(table.blockedUntil),
+  index("idx_blocked_ips_auto_blocked").on(table.autoBlocked),
+]);
+
+export const insertBlockedIpSchema = createInsertSchema(blockedIps).omit({
+  blockedAt: true,
+});
+export type InsertBlockedIp = z.infer<typeof insertBlockedIpSchema>;
+export type BlockedIp = typeof blockedIps.$inferSelect;

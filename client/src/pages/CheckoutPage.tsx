@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { useLocation, useParams } from "wouter";
+import React, { useState, useEffect, useRef } from "react";
+import { useLocation, useParams, useSearch } from "wouter";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useAuth } from "@/hooks/useAuth";
@@ -19,6 +19,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { CreditCard, Globe, CheckCircle, ScrollText, MapPinPlusInside, UserPen, ChevronDown } from "lucide-react";
 import { PaymentSpinner } from "@/components/PaymentSpinner";
 import StripeCheckoutForm from "@/components/StripeCheckoutForm";
+import PayPalCheckoutButton from "@/components/PayPalCheckoutButton";
 import { Book } from "@/types";
 import { Skeleton } from "@/components/ui/skeleton";
 import { staticCoupons } from "@/constant/staticCoupons";
@@ -52,12 +53,16 @@ const validateName = (name: string): boolean => {
 function CheckoutItemPrice({ bookPrice, quantity }: { bookPrice: number; quantity: number }) {
   const { formatAmount, convertPrice } = useCurrency();
   const [convertedPrice, setConvertedPrice] = useState<number>(bookPrice * quantity);
+  const versionRef = useRef(0);
 
   const convertItemPrice = React.useCallback(async () => {
+    const version = ++versionRef.current;
     try {
       const converted = await convertPrice(bookPrice * quantity);
+      if (version !== versionRef.current) return;
       setConvertedPrice(converted?.convertedAmount || (bookPrice * quantity));
     } catch (error) {
+      if (version !== versionRef.current) return;
       console.error('Error converting checkout item price:', error);
       setConvertedPrice(bookPrice * quantity);
     }
@@ -86,7 +91,7 @@ function CheckoutItemPrice({ bookPrice, quantity }: { bookPrice: number; quantit
 
 export default function CheckoutPage() {
   const [location, setLocation] = useLocation();
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const { cartItems: cartContent, cartCount, clearCart, isLoading: isCartLoading } = useGlobalContext();
   const { userCurrency, convertPrice, formatAmount, exchangeRates } = useCurrency();
   const { shippingCost, shippingRate } = useShipping();
@@ -123,11 +128,21 @@ export default function CheckoutPage() {
   const [sameBillingAddress, setSameBillingAddress] = useState(true);
   const [paymentMethod, setPaymentMethod] = useState("stripe");
   const [isProcessing, setIsProcessing] = useState(false);
+  const [spinnerMessage, setSpinnerMessage] = useState("Processing payment...");
   const [giftItem, setGiftItem] = useState<any>(null);
   const [couponCode, setCouponCode] = useState("");
   const [appliedCoupon, setAppliedCoupon] = useState<any>(null);
   const [couponError, setCouponError] = useState("");
   const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
+
+  // Pre-fill coupon from URL param (e.g. /checkout?coupon=SAVE20)
+  const checkoutSearch = useSearch();
+  useEffect(() => {
+    const urlCoupon = new URLSearchParams(checkoutSearch).get('coupon');
+    if (urlCoupon) setCouponCode(urlCoupon.toUpperCase());
+  }, [checkoutSearch]);
+  const [notificationEmail, setNotificationEmail] = useState("");
+  const [notificationEmailError, setNotificationEmailError] = useState("");
   const { mode, bookId, quantity } = useParams();
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
 
@@ -163,43 +178,6 @@ export default function CheckoutPage() {
 
   // Check if cart has any non-gift books
   const hasNonGiftBooks = cartItems.some(item => !(item as any).isGift);
-
-  const tagCoupon = (code: string) => {
-    setIsApplyingCoupon(true);
-
-    const coupon = staticCoupons.find(
-      (c) => c.code === code.toUpperCase()
-    );
-
-    if (!coupon) {
-      setCouponError("Invalid coupon code.");
-      setIsApplyingCoupon(false);
-      return;
-    }
-
-    if (convertedAmounts.subtotal < coupon.minSubtotal) {
-      setCouponError(
-        `This coupon requires a minimum order of $${coupon.minSubtotal}.`
-      );
-      setIsApplyingCoupon(false);
-      return;
-    }
-
-    setAppliedCoupon({
-      code: coupon.code,
-      description: coupon.description,
-      discountType: coupon.discountType,
-      discountValue: coupon.discountValue,
-    });
-
-    setCouponCode("");
-    toast({
-      title: "Coupon Applied!",
-      description: `You saved ${coupon.discountValue}% on your order.`,
-    });
-
-    setIsApplyingCoupon(false);
-  };
 
   const applyCoupon = async () => {
     if (!couponCode.trim()) {
@@ -270,99 +248,6 @@ export default function CheckoutPage() {
       setIsApplyingCoupon(false);
     }
   };
-
-
-  // Apply coupon function
-  // const applyCoupon = async () => {
-  //   if (!couponCode.trim()) {
-  //     setCouponError("Please enter a coupon code");
-  //     return;
-  //   }
-
-  //   setIsApplyingCoupon(true);
-  //   setCouponError("");
-
-
-  //   // Custom logic for $10 off $100+, 20% off $200+, 30% off $300+
-  //   const code = couponCode.trim().toUpperCase();
-  //   if (code === "TENOFF100") {
-  //     if (convertedAmounts.subtotal >= 100) {
-  //       setAppliedCoupon({
-  //         code: "TENOFF100",
-  //         description: "$10 off orders $100+",
-  //         discountType: "fixed_amount",
-  //         discountValue: 10,
-  //       });
-  //       setCouponCode("");
-  //       toast({
-  //         title: "Coupon Applied!",
-  //         description: "You saved $10 on your order.",
-  //       });
-  //     } else {
-  //       setCouponError("This coupon requires a minimum order of $100.");
-  //     }
-  //     setIsApplyingCoupon(false);
-  //     return;
-  //   }
-  //   if (code === "TWENTYOFF200") {
-  //     if (convertedAmounts.subtotal >= 200) {
-  //       setAppliedCoupon({
-  //         code: "TWENTYOFF200",
-  //         description: "20% off orders $200+",
-  //         discountType: "percentage",
-  //         discountValue: 20,
-  //       });
-  //       setCouponCode("");
-  //       toast({
-  //         title: "Coupon Applied!",
-  //         description: "You saved 20% on your order.",
-  //       });
-  //     } else {
-  //       setCouponError("This coupon requires a minimum order of $200.");
-  //     }
-  //     setIsApplyingCoupon(false);
-  //     return;
-  //   }
-  //   if (code === "THIRTYOFF300") {
-  //     if (convertedAmounts.subtotal >= 300) {
-  //       setAppliedCoupon({
-  //         code: "THIRTYOFF300",
-  //         description: "30% off orders $300+",
-  //         discountType: "percentage",
-  //         discountValue: 30,
-  //       });
-  //       setCouponCode("");
-  //       toast({
-  //         title: "Coupon Applied!",
-  //         description: "You saved 30% on your order.",
-  //       });
-  //     } else {
-  //       setCouponError("This coupon requires a minimum order of $300.");
-  //     }
-  //     setIsApplyingCoupon(false);
-  //     return;
-  //   }
-
-  //   // Default API coupon logic
-  //   try {
-  //     const response = await apiRequest("POST", "/api/coupons/validate", {
-  //       code: couponCode.trim(),
-  //       orderAmount: convertedAmounts.subtotal
-  //     });
-
-  //     const data = await response.json();
-  //     setAppliedCoupon(data);
-  //     setCouponCode("");
-  //     toast({
-  //       title: "Coupon Applied!",
-  //       description: `You saved ${data.discountType === 'percentage' ? data.discountValue + '%' : formatAmount(data.discountValue)}`,
-  //     });
-  //   } catch (error: any) {
-  //     setCouponError("Invalid coupon code");
-  //   } finally {
-  //     setIsApplyingCoupon(false);
-  //   }
-  // };
 
   // Remove coupon function
   const removeCoupon = () => {
@@ -441,13 +326,17 @@ export default function CheckoutPage() {
   // Convert all amounts to user's currency for display
   const [convertedAmounts, setConvertedAmounts] = useState({
     subtotal: subtotal,
-    shipping: shippingCost,
+    shipping: checkoutShippingCost,
     tax: tax,
     total: total
   });
 
+  // Version ref to prevent stale async conversions from overwriting current values
+  const conversionVersionRef = useRef(0);
+
   // Convert amounts function
   const convertAmounts = React.useCallback(async () => {
+    const version = ++conversionVersionRef.current;
     try {
       console.log('Checkout conversion attempt:', { subtotal, userCurrency, exchangeRates });
 
@@ -455,6 +344,9 @@ export default function CheckoutPage() {
       const convertedShipping = await convertPrice(checkoutShippingCost);
       const convertedTax = await convertPrice(tax);
       const convertedTotal = await convertPrice(total);
+
+      // Only apply if this is still the latest conversion request
+      if (version !== conversionVersionRef.current) return;
 
       console.log('Checkout conversion results:', {
         original: { subtotal, checkoutShippingCost, tax, total },
@@ -468,6 +360,8 @@ export default function CheckoutPage() {
         total: convertedTotal?.convertedAmount || total
       });
     } catch (error) {
+      // Only apply fallback if this is still the latest conversion request
+      if (version !== conversionVersionRef.current) return;
       console.error('Error converting currencies:', error);
       // Fallback to original amounts
       setConvertedAmounts({
@@ -495,7 +389,7 @@ export default function CheckoutPage() {
     if (exchangeRates && userCurrency !== 'USD') {
       convertAmounts();
     } else {
-      // For USD or when no exchange rates, use original amounts
+      // For USD or when no exchange rates, use original amounts directly
       setConvertedAmounts({
         subtotal: subtotal,
         shipping: checkoutShippingCost,
@@ -503,7 +397,7 @@ export default function CheckoutPage() {
         total: total
       });
     }
-  }, [convertAmounts, exchangeRates, userCurrency]);
+  }, [convertAmounts, exchangeRates, userCurrency, subtotal, checkoutShippingCost, tax, total]);
 
   // Razorpay config
   const { data: razorpayConfig } = useQuery({
@@ -512,6 +406,7 @@ export default function CheckoutPage() {
 
   // Pre-fill user data
   useEffect(() => {
+    if (isAuthLoading) return;
     if (!user) {
       setLocation("/login?redirect=/");
       return;
@@ -520,7 +415,7 @@ export default function CheckoutPage() {
       setCustomerName(`${user.firstName || ""} ${user.lastName || ""}`.trim());
       setCustomerEmail(user.email || "");
     }
-  }, [user]);
+  }, [user, isAuthLoading]);
 
   // Validation handlers
   const handleNameChange = (value: string) => {
@@ -716,9 +611,11 @@ export default function CheckoutPage() {
       // Invalidate pending orders cache for admin dashboard
       queryClient.invalidateQueries({ queryKey: ["/api/orders", "pending"] });
       queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
+      // Invalidate customer-facing order pages so they show the new order
+      queryClient.invalidateQueries({ queryKey: ["/api/my-orders"] });
       toast({
         title: "Order Placed Successfully!",
-        description: `Your order #${data.orderId} has been confirmed.`,
+        description: `Your order ${data.orderNumber || `#${data.orderId}`} has been confirmed.`,
       });
       // Navigate to order detail page with email for guest access
       setLocation(`/orders/${data.orderId}?email=${encodeURIComponent(customerEmail)}`);
@@ -757,7 +654,9 @@ export default function CheckoutPage() {
     }
 
     setIsProcessing(true);
+    setSpinnerMessage("Preparing your payment...");
     setPaymentMethod("razorpay");
+    let modalOpened = false;
 
     try {
       let finalAmount;
@@ -795,10 +694,25 @@ export default function CheckoutPage() {
         amount: orderData.amount,
         currency: orderData.currency,
         name: "A2Z BOOKSHOP",
+        image: "https://a2zbookshop.com/favicon.jpeg",
         description: paymentDescription,
         order_id: orderData.id,
+        config: {
+          display: {
+            blocks: {
+              apple_pay_block: {
+                name: "Apple Pay",
+                instruments: [{ method: "wallet", wallets: ["apple_pay"] }],
+              },
+            },
+            sequence: ["block.apple_pay_block"],
+            preferences: { show_default_blocks: true },
+          },
+        },
         handler: async (response: any) => {
           console.log("Razorpay payment response:", response);
+          setIsProcessing(true);
+          setSpinnerMessage("Verifying your payment...");
 
           try {
             const verifyResult = await apiRequest("POST", "/api/razorpay/verify", {
@@ -816,6 +730,9 @@ export default function CheckoutPage() {
                 tax: tax.toFixed(2),
                 total: total.toFixed(2),
                 paymentMethod: "razorpay-international",
+                notificationEmail: notificationEmail || undefined,
+                couponId: appliedCoupon?.id ?? null,
+                couponDiscountAmount: appliedCoupon?.id ? calculateDiscount() : null,
                 items: cartItems.map(item => ({
                   bookId: item.book.id,
                   quantity: item.quantity,
@@ -830,14 +747,16 @@ export default function CheckoutPage() {
             console.log("Payment verification result:", verifyData);
 
             if (verifyData.status === "success") {
-              setIsProcessing(false);
+              setSpinnerMessage("Completing your order...");
               clearCart();
               // Invalidate pending orders cache for admin dashboard
               queryClient.invalidateQueries({ queryKey: ["/api/orders", "pending"] });
               queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
+              // Invalidate customer-facing order pages so they show the new order
+              queryClient.invalidateQueries({ queryKey: ["/api/my-orders"] });
               toast({
                 title: "Payment Successful!",
-                description: `Your order #${verifyData.orderId} has been placed successfully.`,
+                description: `Your order ${verifyData.orderNumber || `#${verifyData.orderId}`} has been placed successfully.`,
               });
 
               // Navigate to order detail page with email for guest access
@@ -848,6 +767,8 @@ export default function CheckoutPage() {
             }
           } catch (error) {
             console.error("Payment verification error:", error);
+            setIsProcessing(false);
+            setSpinnerMessage("Processing payment...");
 
             // Check if it's a network error or parsing error
             if (error instanceof TypeError && error.message.includes('fetch')) {
@@ -918,8 +839,21 @@ export default function CheckoutPage() {
           description: errorMessage,
           variant: "destructive",
         });
+
+        // Send payment failed email to customer
+        if (customerEmail) {
+          apiRequest("POST", "/api/stripe/payment-failed-email", {
+            customerEmail,
+            customerName,
+            amount: String(total),
+            currency: "USD",
+            paymentMethod: "International Card (Razorpay)",
+            errorMessage: response.error?.description || response.error?.reason || "Payment could not be processed",
+          }).catch(() => { /* Non-critical */ });
+        }
       });
 
+      modalOpened = true;
       razorpay.open();
     } catch (error) {
       console.error("Razorpay payment error:", error);
@@ -928,8 +862,201 @@ export default function CheckoutPage() {
         description: error instanceof Error ? error.message : "Failed to initialize payment",
         variant: "destructive",
       });
-    } finally {
       setIsProcessing(false);
+      setSpinnerMessage("Processing payment...");
+    } finally {
+      // Only kill the spinner here if the modal never opened (error before open)
+      if (!modalOpened) {
+        setIsProcessing(false);
+        setSpinnerMessage("Processing payment...");
+      }
+    }
+  };
+
+  const handleRazorpayUpiPayment = async () => {
+    if (!(razorpayConfig as any)?.key_id) {
+      toast({
+        title: "Payment Error",
+        description: "Razorpay configuration not available",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (!window.Razorpay) {
+      toast({
+        title: "Payment Error",
+        description: "Razorpay payment system not loaded. Please refresh the page.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // Calculate INR amount
+    let inrAmount: number;
+    if (userCurrency === "INR") {
+      inrAmount = convertedAmounts.total;
+    } else if (exchangeRates && exchangeRates["INR"]) {
+      inrAmount = Math.round(total * exchangeRates["INR"] * 100) / 100;
+    } else {
+      toast({
+        title: "Payment Error",
+        description: "Could not determine INR amount. Please select INR as your currency and try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (inrAmount < 1) {
+      toast({
+        title: "Minimum Amount Required",
+        description: "UPI payments require a minimum of ₹1.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    setIsProcessing(true);
+    setSpinnerMessage("Preparing UPI payment...");
+    setPaymentMethod("razorpay");
+    let modalOpened = false;
+
+    try {
+      const orderResponse = await apiRequest("POST", "/api/razorpay/order", {
+        amount: inrAmount,
+        currency: "INR",
+        receipt: `upi_${Date.now()}`,
+        international: false,
+      });
+
+      const orderData = await orderResponse.json();
+
+      const options = {
+        key: (razorpayConfig as any).key_id,
+        amount: orderData.amount,
+        currency: "INR",
+        name: "A2Z BOOKSHOP",
+        image: "https://a2zbookshop.com/favicon.jpeg",
+        description: "Book Order Payment via UPI",
+        order_id: orderData.id,
+        config: {
+          display: {
+            blocks: {
+              upi_block: {
+                name: "Pay via UPI",
+                instruments: [{ method: "upi" }],
+              },
+              apple_pay_block: {
+                name: "Apple Pay",
+                instruments: [{ method: "wallet", wallets: ["apple_pay"] }],
+              },
+            },
+            sequence: ["block.upi_block", "block.apple_pay_block"],
+            preferences: { show_default_blocks: true },
+          },
+        },
+        handler: async (response: any) => {
+          setIsProcessing(true);
+          setSpinnerMessage("Verifying your UPI payment...");
+          try {
+            const verifyResult = await apiRequest("POST", "/api/razorpay/verify", {
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_signature: response.razorpay_signature,
+              orderData: {
+                customerName,
+                customerEmail,
+                customerPhone,
+                shippingAddress,
+                billingAddress: sameBillingAddress ? shippingAddress : billingAddress,
+                subtotal: subtotal.toFixed(2),
+                shipping: checkoutShippingCost.toFixed(2),
+                tax: tax.toFixed(2),
+                total: total.toFixed(2),
+                paymentMethod: "upi",
+                notificationEmail: notificationEmail || undefined,
+                couponId: appliedCoupon?.id ?? null,
+                couponDiscountAmount: appliedCoupon?.id ? calculateDiscount() : null,
+                items: cartItems.map((item) => ({
+                  bookId: item.book.id,
+                  quantity: item.quantity,
+                  price: item.book.price,
+                  title: item.book.title,
+                  author: item.book.author,
+                })),
+              },
+            });
+
+            const verifyData = await verifyResult.json();
+
+            if (verifyData.status === "success") {
+              setSpinnerMessage("Completing your order...");
+              clearCart();
+              queryClient.invalidateQueries({ queryKey: ["/api/orders", "pending"] });
+              queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
+              queryClient.invalidateQueries({ queryKey: ["/api/my-orders"] });
+              toast({
+                title: "Payment Successful!",
+                description: `Your order ${verifyData.orderNumber || `#${verifyData.orderId}`} has been placed successfully.`,
+              });
+              setLocation(`/orders/${verifyData.orderId}?email=${encodeURIComponent(customerEmail)}`);
+            } else {
+              throw new Error(verifyData.message || "UPI payment verification failed");
+            }
+          } catch (error: any) {
+            console.error("UPI payment verification error:", error);
+            setIsProcessing(false);
+            toast({
+              title: "Payment Verification Failed",
+              description: error.message || "Could not verify UPI payment. Please contact support.",
+              variant: "destructive",
+            });
+          }
+        },
+        prefill: {
+          name: customerName,
+          email: customerEmail,
+          contact: customerPhone,
+          method: "upi",
+        },
+        theme: { color: "#7C3AED" },
+        modal: {
+          ondismiss: () => {
+            setIsProcessing(false);
+            toast({
+              title: "Payment Cancelled",
+              description: "UPI payment was cancelled.",
+              variant: "destructive",
+            });
+          },
+        },
+      };
+
+      const razorpayInstance = new window.Razorpay(options);
+      razorpayInstance.on("payment.failed", (response: any) => {
+        setIsProcessing(false);
+        toast({
+          title: "UPI Payment Failed",
+          description: response.error?.description || "UPI payment could not be processed. Please try again.",
+          variant: "destructive",
+        });
+      });
+      modalOpened = true;
+      razorpayInstance.open();
+    } catch (error: any) {
+      console.error("UPI payment error:", error);
+      toast({
+        title: "Payment Error",
+        description: error.message || "Failed to initiate UPI payment.",
+        variant: "destructive",
+      });
+      setIsProcessing(false);
+      setSpinnerMessage("Processing payment...");
+    } finally {
+      if (!modalOpened) {
+        setIsProcessing(false);
+        setSpinnerMessage("Processing payment...");
+      }
     }
   };
 
@@ -967,9 +1094,9 @@ export default function CheckoutPage() {
       <SEO
         title="Checkout"
         description="Complete your book purchase securely at A2Z BOOKSHOP. Multiple payment options including PayPal, credit cards, and Razorpay."
-        keywords="checkout, secure payment, buy books, online payment, book purchase"
         url="https://a2zbookshop.com/checkout"
         type="website"
+        noindex
       />
       <div className="container-custom mt-6">
         <h1 className="text-3xl font-bold text-base-black mb-8">Checkout</h1>
@@ -1002,19 +1129,63 @@ export default function CheckoutPage() {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="customerEmail">Email Address *</Label>
-                    <Input
-                      id="customerEmail"
-                      type="email"
-                      value={customerEmail}
-                      onChange={(e) => handleEmailChange(e.target.value)}
-                      placeholder="Enter your email address"
-                      required
-                      className={emailError ? "border-red-500" : ""}
-                    />
+                    {isAuthenticated ? (
+                      <div className="relative">
+                        <Input
+                          id="customerEmail"
+                          type="email"
+                          value={customerEmail}
+                          readOnly
+                          className="bg-gray-50 border-gray-200 text-gray-700 cursor-not-allowed pr-28"
+                        />
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-green-700 bg-green-100 px-2 py-0.5 rounded-full select-none">
+                          Account Email
+                        </span>
+                      </div>
+                    ) : (
+                      <Input
+                        id="customerEmail"
+                        type="email"
+                        value={customerEmail}
+                        onChange={(e) => handleEmailChange(e.target.value)}
+                        placeholder="Enter your email address"
+                        required
+                        className={emailError ? "border-red-500" : ""}
+                      />
+                    )}
                     {emailError && <p className="text-sm text-red-600">{emailError}</p>}
                   </div>
-                </div>
-                <div className="space-y-2">
+                  {isAuthenticated && (
+                    <div className="space-y-2">
+                      <Label htmlFor="notificationEmail">
+                        Also notify another email{" "}
+                        <span className="text-gray-400 font-normal">(optional)</span>
+                      </Label>
+                      <Input
+                        id="notificationEmail"
+                        type="email"
+                        value={notificationEmail}
+                        onChange={(e) => {
+                          setNotificationEmail(e.target.value);
+                          if (e.target.value && !validateEmail(e.target.value)) {
+                            setNotificationEmailError("Please enter a valid email address");
+                          } else {
+                            setNotificationEmailError("");
+                          }
+                        }}
+                        placeholder="e.g. work@example.com"
+                        className={notificationEmailError ? "border-red-500" : ""}
+                      />
+                      {notificationEmailError && (
+                        <p className="text-sm text-red-600">{notificationEmailError}</p>
+                      )}
+                      <p className="text-xs text-gray-500">
+                        Order confirmation will be sent to both your account email and this address.
+                      </p>
+                    </div>
+                  )}
+
+                   <div className="space-y-2">
                   <Label htmlFor="customerPhone">Phone Number *</Label>
                   <div className="flex flex-row gap-2 w-full">
                     <div className="relative phone-country-dropdown-container w-32">
@@ -1093,6 +1264,8 @@ export default function CheckoutPage() {
                   {phoneError && <p className="text-sm text-red-600">{phoneError}</p>}
                   <p className="text-xs text-gray-500">Type +1, +91 etc. for manual entry or country letters to search. Phone format: Numbers, spaces, hyphens, and parentheses only</p>
                 </div>
+                </div>
+               
               </CardContent>
             </Card>
 
@@ -1226,6 +1399,34 @@ export default function CheckoutPage() {
                         </Label>
                       </div>
                     </div>
+
+                    <div className="flex items-center space-x-3 p-4 border rounded-xl border-[#7C3AED]/30 bg-[#7C3AED]/5">
+                      <RadioGroupItem value="upi" id="upi" />
+                      <div className="flex items-center space-x-2 flex-1">
+                        <svg className="w-5 h-5 text-[#7C3AED]" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none"/>
+                        </svg>
+                        <Label htmlFor="upi" className="flex-1 cursor-pointer">
+                          <span className="font-semibold text-[#7C3AED]">UPI</span> - Unified Payments Interface
+                          <Badge variant="secondary" className="ml-2 bg-[#7C3AED]/10 text-[#7C3AED]">UPI</Badge>
+                          <p className="text-xs text-gray-500 mt-1">GPay, PhonePe, Paytm, BHIM &amp; more · Charged in ₹ INR</p>
+                        </Label>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center space-x-3 p-4 border rounded-xl border-[#003087]/30 bg-[#003087]/5">
+                      <RadioGroupItem value="paypal" id="paypal" />
+                      <div className="flex items-center space-x-2 flex-1">
+                        <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none">
+                          <path d="M7.076 21.337H2.47a.641.641 0 0 1-.633-.74L4.944.901C5.026.382 5.474 0 5.998 0h7.46c2.57 0 4.578.543 5.69 1.81 1.01 1.15 1.304 2.42 1.012 4.287-.023.143-.047.288-.077.437-.983 5.05-4.349 6.797-8.647 6.797h-2.19c-.524 0-.968.382-1.05.9l-1.12 7.106zm14.146-14.42a3.35 3.35 0 0 0-.607-.541c-.013.076-.026.175-.041.254-.59 3.025-2.566 6.648-8.993 6.648H9.39l-1.532 9.688h3.261c.524 0 .968-.381 1.05-.9l.043-.218.837-5.308.054-.294c.082-.519.526-.9 1.05-.9h.662c4.302 0 7.666-1.748 8.648-6.797.41-2.098.203-3.847-.84-5.132z" fill="#009cde"/>
+                        </svg>
+                        <Label htmlFor="paypal" className="flex-1 cursor-pointer">
+                          <span className="font-semibold text-[#003087]">PayPal</span> - Pay with PayPal
+                          <Badge variant="secondary" className="ml-2 bg-[#003087]/10 text-[#003087]">Secure</Badge>
+                          <p className="text-xs text-gray-500 mt-1">Pay via your PayPal account or saved cards · Redirects to PayPal</p>
+                        </Label>
+                      </div>
+                    </div>
                   </div>
                 </RadioGroup>
 
@@ -1254,10 +1455,16 @@ export default function CheckoutPage() {
                           title: item.book?.title,
                           author: item.book?.author,
                         }))}
+                        notificationEmail={notificationEmail || undefined}
+                        appliedCoupon={appliedCoupon?.id ? { id: appliedCoupon.id, discountAmount: calculateDiscount() } : undefined}
                         onSuccess={(orderId) => {
                           clearCart();
                           queryClient.invalidateQueries({
                             queryKey: ["/api/orders"],
+                          });
+                          // Invalidate customer-facing order pages so they show the new order
+                          queryClient.invalidateQueries({
+                            queryKey: ["/api/my-orders"],
                           });
                           setLocation(
                             `/orders/${orderId}?email=${encodeURIComponent(
@@ -1283,6 +1490,59 @@ export default function CheckoutPage() {
                       >
                         {isProcessing ? "Processing..." : "Pay with International Card"}
                       </Button>
+                    </div>
+                  )}
+
+                  {paymentMethod === "upi" && isFormValid && (
+                    <div className="space-y-4">
+                      <p className="text-sm text-gray-600">
+                        Pay instantly using any UPI app — GPay, PhonePe, Paytm, BHIM, and more. Amount will be charged in Indian Rupees (₹).
+                      </p>
+                      <Button
+                        onClick={handleRazorpayUpiPayment}
+                        disabled={isProcessing}
+                        className="w-full bg-[#7C3AED] hover:brightness-110 hover:shadow-md active:scale-[0.98] text-white rounded-full touch-target mobile-button transition-all duration-200"
+                      >
+                        {isProcessing ? "Processing..." : "Pay with UPI"}
+                      </Button>
+                    </div>
+                  )}
+
+                  {paymentMethod === "paypal" && isFormValid && (
+                    <div className="space-y-4">
+                      <p className="text-sm text-gray-600">
+                        You will be redirected to PayPal to complete your payment securely. Supports PayPal balance, bank accounts, and saved cards.
+                      </p>
+                      <PayPalCheckoutButton
+                        amount={total}
+                        currency="USD"
+                        customerData={{
+                          name: customerName,
+                          email: customerEmail,
+                          phone: customerPhone,
+                          shippingAddress: {
+                            street: shippingAddress.street,
+                            city: shippingAddress.city,
+                            state: shippingAddress.state || "",
+                            zip: shippingAddress.zip,
+                            country: shippingAddress.country,
+                          },
+                        }}
+                        cartItems={cartItems}
+                        onSuccess={(orderId) => {
+                          clearCart();
+                          queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
+                          queryClient.invalidateQueries({ queryKey: ["/api/my-orders"] });
+                        }}
+                        onError={(error) => {
+                          toast({
+                            title: "PayPal Error",
+                            description: error.message || "Failed to initiate PayPal payment.",
+                            variant: "destructive",
+                          });
+                        }}
+                        disabled={isProcessing}
+                      />
                     </div>
                   )}
 
@@ -1582,7 +1842,7 @@ export default function CheckoutPage() {
       {/* Payment Loading Spinner */}
       {isProcessing && (
         <PaymentSpinner
-          message={paymentMethod === 'paypal' ? 'Redirecting to PayPal...' : 'Processing payment...'}
+          message={paymentMethod === 'paypal' ? 'Redirecting to PayPal...' : spinnerMessage}
           paymentMethod={paymentMethod === 'paypal' ? 'paypal' : 'razorpay'}
         />
       )}
