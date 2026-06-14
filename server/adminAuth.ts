@@ -1,26 +1,39 @@
 import { RequestHandler } from "express";
+import { storage } from "./storage";
 
 export const requireAdminAuth: RequestHandler = async (req, res, next) => {
   try {
-    console.log('Admin auth check for', req.method, req.path, ':', {
-      sessionExists: !!req.session,
-      sessionId: req.sessionID,
-      adminId: (req.session as any)?.adminId,
-      isAdmin: (req.session as any)?.isAdmin,
-      sessionData: req.session,
-      cookies: req.headers.cookie,
-      contentType: req.headers['content-type']
-    });
+    // Check if user is logged in (either via email, Replit, or OAuth)
+    const userId = (req.session as any)?.userId;
+    const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+    const isPassportAuth = req.isAuthenticated && req.isAuthenticated();
 
-    const adminId = (req.session as any)?.adminId;
-    const isAdmin = (req.session as any)?.isAdmin;
-    
-    if (!adminId || !isAdmin) {
-      console.log('Auth failed - no valid admin session. AdminId:', adminId, 'IsAdmin:', isAdmin);
-      return res.status(401).json({ message: "Admin authentication required" });
+    let user = null;
+
+    // 1. Email / phone-based authentication
+    if (userId && isCustomerAuth) {
+      user = await storage.getUser(userId);
+    }
+    // 2. Google / Facebook OAuth — passport deserialises req.user as the full DB user object (no claims)
+    else if (isPassportAuth && (req.user as any)?.id && !(req.user as any)?.claims) {
+      user = req.user as any;
+    }
+    // 3. Replit authentication — req.user has a claims object
+    else if (isPassportAuth && (req.user as any)?.claims?.sub) {
+      user = await storage.getUser((req.user as any).claims.sub);
     }
 
-    console.log('Admin auth successful for', req.method, req.path);
+    // Check if user exists and has admin role
+    if (!user || user.role !== "admin") {
+      return res.status(403).json({
+        message: "Access denied. Admin privileges required.",
+        requiresAdminRole: true,
+      });
+    }
+
+    // Attach user to request for use in route handlers
+    (req as any).adminUser = user;
+
     next();
   } catch (error) {
     console.error("Admin auth check error:", error);

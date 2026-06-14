@@ -3,6 +3,7 @@ import {
   admins,
   books,
   categories,
+  bookCategories,
   orders,
   orderItems,
   cartItems,
@@ -13,7 +14,7 @@ import {
   returnRequests,
   refundTransactions,
   giftCategories,
-  giftItems,
+  // giftItems, // DEPRECATED - using categories directly
   homepageContent,
   coupons,
   couponUsages,
@@ -25,6 +26,7 @@ import {
   type InsertBook,
   type Category,
   type InsertCategory,
+  type BookCategory,
   type Order,
   type InsertOrder,
   type OrderItem,
@@ -45,8 +47,8 @@ import {
   type InsertRefundTransaction,
   type GiftCategory,
   type InsertGiftCategory,
-  type GiftItem,
-  type InsertGiftItem,
+  // type GiftItem, // DEPRECATED
+  // type InsertGiftItem, // DEPRECATED
   type HomepageContent,
   type InsertHomepageContent,
   type Coupon,
@@ -59,9 +61,14 @@ import {
   InsertBanner,
   banners,
   giftCart,
+  subcategories,
+  type SubCategory,
+  type InsertSubCategory,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, desc, asc, like, and, or, sql, count, gte, lt } from "drizzle-orm";
+import { eq, desc, asc, like, and, or, sql, count, gte, lt, inArray } from "drizzle-orm";
+import { fuzzyMatch, getFuzzyMatchScore, findBestFuzzyMatches, normalizeText } from "./fuzzySearch";
+import { logAudit } from "./auditLog";
 
 export interface IStorage {
   // User operations (required for Replit Auth)
@@ -75,11 +82,18 @@ export interface IStorage {
   getCategories(): Promise<Category[]>;
   createCategory(category: InsertCategory): Promise<Category>;
   updateCategory(id: number, category: Partial<InsertCategory>): Promise<Category>;
-  deleteCategory(id: number): Promise<void>;
+  deleteCategory(id: number, adminId?: number, ipAddress?: string): Promise<void>;
+
+  // Subcategory operations
+  getSubCategories(categoryId?: number): Promise<SubCategory[]>;
+  createSubCategory(subCategory: InsertSubCategory): Promise<SubCategory>;
+  updateSubCategory(id: number, subCategory: Partial<InsertSubCategory>): Promise<SubCategory>;
+  deleteSubCategory(id: number): Promise<void>;
 
   // Book operations
   getBooks(options?: {
     categoryId?: number;
+    subCategoryId?: number;
     condition?: string;
     featured?: boolean;
     bestseller?: boolean;
@@ -91,11 +105,15 @@ export interface IStorage {
     offset?: number;
     sortBy?: string;
     sortOrder?: "asc" | "desc";
-  }): Promise<{ books: Book[]; total: number }>;
-  getBookById(id: number): Promise<(Book & { category?: Category }) | undefined>;
+    includeOutOfStock?: boolean;
+    includeHidden?: boolean;
+  }): Promise<{ books: (Book & { categories: Category[] })[]; total: number }>;
+  getBookById(id: number): Promise<(Book & { category?: Category; categories?: Category[] }) | undefined>;
   createBook(book: InsertBook): Promise<Book>;
   updateBook(id: number, book: Partial<InsertBook>): Promise<Book>;
-  deleteBook(id: number): Promise<void>;
+  setBookCategories(bookId: number, categoryIds: number[]): Promise<void>;
+  isCategoryInUse(categoryId: number): Promise<boolean>;
+  deleteBook(id: number, adminId?: number, ipAddress?: string): Promise<void>;
   updateBookStock(id: number, quantity: number): Promise<void>;
   getSearchSuggestions(query: string): Promise<string[]>;
 
@@ -180,18 +198,21 @@ export interface IStorage {
 
   // Gift Categories operations
   getGiftCategories(): Promise<GiftCategory[]>;
+  getDistinctGiftCategoryTypes(): Promise<string[]>;
+  renameGiftCategoryType(oldType: string, newType: string): Promise<number>;
+  deleteGiftCategoryType(type: string): Promise<number>;
   getGiftCategoryById(id: number): Promise<GiftCategory | undefined>;
   createGiftCategory(category: InsertGiftCategory): Promise<GiftCategory>;
   updateGiftCategory(id: number, category: Partial<InsertGiftCategory>): Promise<GiftCategory>;
   deleteGiftCategory(id: number): Promise<void>;
 
-  // Gift Items operations
-  getGiftItems(): Promise<GiftItem[]>;
-  getGiftItemById(id: number): Promise<GiftItem | undefined>;
-  createGiftItem(giftItem: InsertGiftItem): Promise<GiftItem>;
-  updateGiftItem(id: number, giftItem: Partial<InsertGiftItem>): Promise<GiftItem>;
-  deleteGiftItem(id: number): Promise<void>;
-  updateGiftItemOrder(items: { id: number; sortOrder: number }[]): Promise<void>;
+  // Gift Items operations - DEPRECATED (using categories directly now)
+  // getGiftItems(): Promise<GiftItem[]>;
+  // getGiftItemById(id: number): Promise<GiftItem | undefined>;
+  // createGiftItem(giftItem: InsertGiftItem): Promise<GiftItem>;
+  // updateGiftItem(id: number, giftItem: Partial<InsertGiftItem>): Promise<GiftItem>;
+  // deleteGiftItem(id: number): Promise<void>;
+  // updateGiftItemOrder(items: { id: number; sortOrder: number }[]): Promise<void>;
 
   // Homepage Content operations
   getHomepageContent(): Promise<HomepageContent[]>;
@@ -206,7 +227,7 @@ export interface IStorage {
   getCouponByCode(code: string): Promise<Coupon | undefined>;
   createCoupon(coupon: InsertCoupon): Promise<Coupon>;
   updateCoupon(id: number, coupon: Partial<InsertCoupon>): Promise<Coupon>;
-  deleteCoupon(id: number): Promise<void>;
+  deleteCoupon(id: number, adminId?: number, ipAddress?: string): Promise<void>;
   validateCoupon(code: string, customerEmail: string, orderAmount: number): Promise<{
     valid: boolean;
     coupon?: Coupon;
@@ -227,6 +248,7 @@ export interface IStorage {
   createBookRequest(bookRequest: InsertBookRequest): Promise<BookRequest>;
   updateBookRequest(id: number, updates: Partial<BookRequest>): Promise<BookRequest>;
   deleteBookRequest(id: number): Promise<void>;
+  deleteUserAccount(userId: string): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -247,19 +269,79 @@ export class DatabaseStorage implements IStorage {
         .limit(limit)
         .offset(offset);
 
-      const customersWithStats = customers.map(customer => ({
-        id: customer.id,
-        email: customer.email,
-        phone: customer.phone,
-        firstName: customer.firstName,
-        lastName: customer.lastName,
-        authProvider: customer.authProvider,
-        createdAt: customer.createdAt,
-        isEmailVerified: customer.isEmailVerified,
-        totalOrders: 0,
-        totalSpent: "0",
-        lastOrderDate: null
-      }));
+      if (customers.length === 0) {
+        return { customers: [], total };
+      }
+
+      const customerIds = customers.map(c => c.id);
+      const customerEmails = customers.map(c => c.email).filter(Boolean) as string[];
+
+      // Fetch real order stats matching by userId OR customerEmail (covers guest/email-only orders)
+      // Use a raw aggregate per customer identity
+      const orderStatsRaw = await db
+        .select({
+          matchId: sql<string>`COALESCE(${orders.userId}, '')`,
+          matchEmail: sql<string>`LOWER(${orders.customerEmail})`,
+          totalOrders: count(),
+          totalSpent: sql<string>`COALESCE(SUM(${orders.total}::numeric), 0)::text`,
+          lastOrderDate: sql<string | null>`MAX(${orders.createdAt})`
+        })
+        .from(orders)
+        .where(
+          or(
+            inArray(orders.userId, customerIds),
+            inArray(sql<string>`LOWER(${orders.customerEmail})`, customerEmails.map(e => e.toLowerCase()))
+          )
+        )
+        .groupBy(orders.userId, orders.customerEmail);
+
+      // Build a stats map keyed by customerId — merge rows belonging to same customer
+      const statsMap = new Map<string, { totalOrders: number; totalSpent: number; lastOrderDate: string | null }>();
+
+      for (const row of orderStatsRaw) {
+        // Find which customer this row belongs to
+        const customer =
+          customers.find(c => c.id === row.matchId) ||
+          customers.find(c => c.email?.toLowerCase() === row.matchEmail?.toLowerCase());
+
+        if (!customer) continue;
+
+        const existing = statsMap.get(customer.id);
+        const rowOrders = Number(row.totalOrders) || 0;
+        const rowSpent = parseFloat(row.totalSpent) || 0;
+        const rowDate = row.lastOrderDate;
+
+        if (!existing) {
+          statsMap.set(customer.id, {
+            totalOrders: rowOrders,
+            totalSpent: rowSpent,
+            lastOrderDate: rowDate ?? null,
+          });
+        } else {
+          existing.totalOrders += rowOrders;
+          existing.totalSpent += rowSpent;
+          if (rowDate && (!existing.lastOrderDate || rowDate > existing.lastOrderDate)) {
+            existing.lastOrderDate = rowDate;
+          }
+        }
+      }
+
+      const customersWithStats = customers.map(customer => {
+        const stats = statsMap.get(customer.id);
+        return {
+          id: customer.id,
+          email: customer.email,
+          phone: customer.phone,
+          firstName: customer.firstName,
+          lastName: customer.lastName,
+          authProvider: customer.authProvider,
+          createdAt: customer.createdAt,
+          isEmailVerified: customer.isEmailVerified,
+          totalOrders: stats?.totalOrders || 0,
+          totalSpent: stats ? stats.totalSpent.toFixed(2) : "0",
+          lastOrderDate: stats?.lastOrderDate || null
+        };
+      });
 
       return { customers: customersWithStats, total };
     } catch (error) {
@@ -336,14 +418,57 @@ export class DatabaseStorage implements IStorage {
     return updatedCategory;
   }
 
-  async deleteCategory(id: number): Promise<void> {
+  async deleteCategory(id: number, adminId?: number, ipAddress?: string): Promise<void> {
+    // Fetch category before deletion for audit trail
+    const category = await db.select().from(categories).where(eq(categories.id, id)).limit(1);
+    const categoryData = category[0];
+
+    if (!categoryData) {
+      throw new Error("Category not found");
+    }
+
     await db.delete(categories).where(eq(categories.id, id));
+
+    // Log deletion to audit trail
+    await logAudit({
+      tableName: 'categories',
+      recordId: id,
+      action: 'DELETE',
+      adminId,
+      oldData: categoryData,
+      ipAddress,
+      notes: `Deleted category: ${categoryData.name}`,
+    });
+  }
+
+  // Subcategory operations
+  async getSubCategories(categoryId?: number): Promise<SubCategory[]> {
+    if (categoryId !== undefined) {
+      return await db.select().from(subcategories).where(eq(subcategories.categoryId, categoryId)).orderBy(asc(subcategories.sort_order), asc(subcategories.name));
+    }
+    return await db.select().from(subcategories).orderBy(asc(subcategories.categoryId), asc(subcategories.sort_order), asc(subcategories.name));
+  }
+
+  async createSubCategory(subCategory: InsertSubCategory): Promise<SubCategory> {
+    const [newSubCategory] = await db.insert(subcategories).values(subCategory).returning();
+    return newSubCategory;
+  }
+
+  async updateSubCategory(id: number, subCategory: Partial<InsertSubCategory>): Promise<SubCategory> {
+    const [updated] = await db.update(subcategories).set(subCategory).where(eq(subcategories.id, id)).returning();
+    return updated;
+  }
+
+  async deleteSubCategory(id: number): Promise<void> {
+    await db.delete(subcategories).where(eq(subcategories.id, id));
   }
 
   // Book operations
   async getBooks(options: {
     categoryId?: number;
+    subCategoryId?: number;
     condition?: string;
+    binding?: string;
     featured?: boolean;
     bestseller?: boolean;
     trending?: boolean;
@@ -351,16 +476,20 @@ export class DatabaseStorage implements IStorage {
     boxSet?: boolean;
     search?: string;
     titleOnly?: boolean;
+    includeOutOfStock?: boolean;
+    includeHidden?: boolean;
     minPrice?: number;
     maxPrice?: number;
     limit?: number;
     offset?: number;
     sortBy?: string;
     sortOrder?: "asc" | "desc";
-  } = {}): Promise<{ books: Book[]; total: number }> {
+  } = {}): Promise<{ books: (Book & { categories: Category[] })[]; total: number }> {
     const {
       categoryId,
+      subCategoryId,
       condition,
+      binding,
       featured,
       bestseller,
       trending,
@@ -368,6 +497,8 @@ export class DatabaseStorage implements IStorage {
       boxSet,
       search,
       titleOnly,
+      includeOutOfStock,
+      includeHidden,
       minPrice,
       maxPrice,
       limit = 12,
@@ -378,19 +509,34 @@ export class DatabaseStorage implements IStorage {
 
     const conditions = [];
 
-    // Always exclude out of stock books (stock = 0)
-    conditions.push(sql`${books.stock} > 0`);
+    // Exclude out of stock books unless explicitly included (for admin inventory)
+    if (!includeOutOfStock) {
+      conditions.push(sql`${books.stock} > 0`);
+    }
 
-    if (categoryId) conditions.push(eq(books.categoryId, categoryId));
+    // Exclude hidden books unless explicitly requested (admin only)
+    if (!includeHidden) {
+      conditions.push(sql`(${books.isHidden} IS NULL OR ${books.isHidden} = false)`);
+    }
+
+    if (categoryId) conditions.push(
+      sql`(${books.categoryId} = ${categoryId} OR ${books.id} IN (SELECT book_id FROM book_categories WHERE category_id = ${categoryId}))`
+    );
+    if (subCategoryId) conditions.push(eq(books.subCategoryId, subCategoryId));
     if (condition) conditions.push(eq(books.condition, condition));
+    if (binding) conditions.push(eq(books.binding, binding));
     if (featured !== undefined) conditions.push(eq(books.featured, featured));
     if (bestseller !== undefined) conditions.push(eq(books.bestseller, bestseller));
     if (trending !== undefined) conditions.push(eq(books.trending, trending));
     if (newArrival !== undefined) conditions.push(eq(books.newArrival, newArrival));
     if (boxSet !== undefined) conditions.push(eq(books.boxSet, boxSet));
-    if (search?.trim()) {
+    
+    // Track if we're doing a search
+    const isSearchQuery = search?.trim();
+    
+    if (isSearchQuery) {
       const normalize = (str: string) => str.toLowerCase().replace(/[^a-z0-9]/g, "");
-      const normalizedSearchTerm = normalize(search);
+      const normalizedSearchTerm = normalize(isSearchQuery); // Use isSearchQuery which is guaranteed to be a string
       const normalizeField = (field: any) =>
         sql`REGEXP_REPLACE(LOWER(${field}), '[^a-z0-9]', '', 'g')`;
       if (titleOnly) {
@@ -405,8 +551,7 @@ export class DatabaseStorage implements IStorage {
           or(
             sql`${normalizeField(books.title)} LIKE ${`%${normalizedSearchTerm}%`}`,
             sql`${normalizeField(books.author)} LIKE ${`%${normalizedSearchTerm}%`}`,
-            sql`${normalizeField(books.isbn)} LIKE ${`%${normalizedSearchTerm}%`}`,
-            sql`${normalizeField(books.description)} LIKE ${`%${normalizedSearchTerm}%`}`
+            sql`${normalizeField(books.isbn)} LIKE ${`%${normalizedSearchTerm}%`}`
           )
         );
       }
@@ -425,9 +570,9 @@ export class DatabaseStorage implements IStorage {
 
     const sortColumns: Record<string, any> = {
       id: books.id,
-      title: books.title,
-      author: books.author,
-      price: books.price,
+      title: sql`LOWER(${books.title})`,
+      author: sql`LOWER(${books.author})`,
+      price: sql`CAST(${books.price} AS NUMERIC)`,
       stock: books.stock,
       publishedYear: books.publishedYear,
       publisher: books.publisher,
@@ -437,7 +582,7 @@ export class DatabaseStorage implements IStorage {
       newArrival: books.newArrival,
       boxSet: books.boxSet,
       createdAt: books.createdAt,
-      updatedAt: books.updatedAt,
+      updatedAt: sql`COALESCE(${books.updatedAt}, ${books.createdAt})`,
     };
     let orderExpr;
     if (sortBy && sortColumns[sortBy]) {
@@ -446,18 +591,109 @@ export class DatabaseStorage implements IStorage {
       // Fallback to createdAt
       orderExpr = sortOrder === "asc" ? asc(books.createdAt) : desc(books.createdAt);
     }
-    const booksList = await db
+    let booksList = await db
       .select()
       .from(books)
       .where(whereClause)
       .orderBy(orderExpr)
       .limit(limit)
       .offset(offset);
+    // Attach categories from junction table to each book
+    const attachCategories = async (list: Book[]) => {
+      if (list.length === 0) return [];
+      const ids = list.map(b => b.id);
+      const junctionRows = await db
+        .select({ bookId: bookCategories.bookId, category: categories })
+        .from(bookCategories)
+        .innerJoin(categories, eq(bookCategories.categoryId, categories.id))
+        .where(sql`${bookCategories.bookId} IN (${sql.join(ids.map(id => sql`${id}`), sql`, `)})`);
+      const map = new Map<number, Category[]>();
+      for (const row of junctionRows) {
+        if (!map.has(row.bookId)) map.set(row.bookId, []);
+        map.get(row.bookId)!.push(row.category);
+      }
+      return list.map(b => ({ ...b, categories: map.get(b.id) ?? [] }));
+    };
+    if (isSearchQuery && total < 5) {
+      console.log('Exact search returned', total, 'results. Trying fuzzy search...');
+      
+      // TypeScript: we know search is a string here since isSearchQuery is truthy
+      const searchTerm = search!; // Non-null assertion
+      
+      // Get all books that match other filters (without search)
+      const baseConditions = [];
+      baseConditions.push(sql`${books.stock} > 0`);
+      if (categoryId) baseConditions.push(
+        sql`(${books.categoryId} = ${categoryId} OR ${books.id} IN (SELECT book_id FROM book_categories WHERE category_id = ${categoryId}))`
+      );
+      if (condition) baseConditions.push(eq(books.condition, condition));
+      if (featured !== undefined) baseConditions.push(eq(books.featured, featured));
+      if (bestseller !== undefined) baseConditions.push(eq(books.bestseller, bestseller));
+      if (trending !== undefined) baseConditions.push(eq(books.trending, trending));
+      if (newArrival !== undefined) baseConditions.push(eq(books.newArrival, newArrival));
+      if (boxSet !== undefined) baseConditions.push(eq(books.boxSet, boxSet));
+      if (minPrice) baseConditions.push(sql`${books.price} >= ${minPrice}`);
+      if (maxPrice) baseConditions.push(sql`${books.price} <= ${maxPrice}`);
+      
+      const baseWhereClause = baseConditions.length > 0 ? and(...baseConditions) : undefined;
+      
+      // Get all books for fuzzy matching (limit to reasonable number for performance)
+      const allBooks = await db
+        .select()
+        .from(books)
+        .where(baseWhereClause)
+        .limit(500); // Limit for performance
+      
+      // Apply fuzzy matching — threshold 0.70 to avoid false positives (e.g. "chinese"≈"chimneys", "motivational"≈"international")
+      const fuzzyMatches = allBooks
+        .map(book => {
+          let score = 0;
+          
+          if (titleOnly) {
+            // Check title and publisher for fuzzy match
+            if (fuzzyMatch(searchTerm, book.title, 0.70)) {
+              score = Math.max(score, getFuzzyMatchScore(searchTerm, book.title));
+            }
+            if (book.publisher && fuzzyMatch(searchTerm, book.publisher, 0.70)) {
+              score = Math.max(score, getFuzzyMatchScore(searchTerm, book.publisher));
+            }
+          } else {
+            // Check title, author, ISBN for fuzzy match (description excluded to avoid false positives)
+            if (fuzzyMatch(searchTerm, book.title, 0.70)) {
+              score = Math.max(score, getFuzzyMatchScore(searchTerm, book.title) * 1.2); // Boost title matches
+            }
+            if (fuzzyMatch(searchTerm, book.author, 0.70)) {
+              score = Math.max(score, getFuzzyMatchScore(searchTerm, book.author) * 1.1); // Boost author matches
+            }
+            if (book.isbn && fuzzyMatch(searchTerm, book.isbn, 0.7)) {
+              score = Math.max(score, getFuzzyMatchScore(searchTerm, book.isbn));
+            }
+          }
+          
+          return { book, score };
+        })
+        .filter(item => item.score >= 50) // Minimum score to cut off marginal fuzzy matches
+        .sort((a, b) => b.score - a.score);
+      
+      console.log('Fuzzy search found', fuzzyMatches.length, 'matches');
+      
+      if (fuzzyMatches.length > 0) {
+        // Use fuzzy matches instead of exact matches
+        booksList = fuzzyMatches
+          .slice(offset, offset + limit)
+          .map(item => item.book);
+        
+        return { 
+          books: await attachCategories(booksList), 
+          total: fuzzyMatches.length 
+        };
+      }
+    }
 
-    return { books: booksList, total };
+    return { books: await attachCategories(booksList), total };
   }
 
-  async getBookById(id: number): Promise<(Book & { category?: Category }) | undefined> {
+  async getBookById(id: number): Promise<(Book & { category?: Category; categories?: Category[] }) | undefined> {
     const [result] = await db
       .select()
       .from(books)
@@ -466,9 +702,19 @@ export class DatabaseStorage implements IStorage {
 
     if (!result) return undefined;
 
+    // Fetch all categories for this book from the junction table
+    const junctionRows = await db
+      .select({ category: categories })
+      .from(bookCategories)
+      .innerJoin(categories, eq(bookCategories.categoryId, categories.id))
+      .where(eq(bookCategories.bookId, id));
+
+    const allCategories = junctionRows.map(r => r.category);
+
     return {
       ...result.books,
       category: result.categories || undefined,
+      categories: allCategories.length > 0 ? allCategories : (result.categories ? [result.categories] : []),
     };
   }
 
@@ -486,15 +732,63 @@ export class DatabaseStorage implements IStorage {
     return updatedBook;
   }
 
-  async deleteBook(id: number): Promise<void> {
+  async setBookCategories(bookId: number, categoryIds: number[]): Promise<void> {
+    // Delete existing junction rows for this book
+    await db.delete(bookCategories).where(eq(bookCategories.bookId, bookId));
+    // Insert new ones
+    if (categoryIds.length > 0) {
+      await db.insert(bookCategories).values(
+        categoryIds.map(categoryId => ({ bookId, categoryId }))
+      );
+    }
+    // Keep books.categoryId in sync with first category (backward compat)
+    const primaryCategoryId = categoryIds.length > 0 ? categoryIds[0] : null;
+    await db.update(books).set({ categoryId: primaryCategoryId }).where(eq(books.id, bookId));
+  }
+
+  async isCategoryInUse(categoryId: number): Promise<boolean> {
+    // Check junction table (covers all books regardless of stock)
+    const [{ total }] = await db
+      .select({ total: count() })
+      .from(bookCategories)
+      .where(eq(bookCategories.categoryId, categoryId));
+    if (total > 0) return true;
+    // Also check books.categoryId for legacy books not yet in junction table
+    const [{ legacyTotal }] = await db
+      .select({ legacyTotal: count() })
+      .from(books)
+      .where(eq(books.categoryId, categoryId));
+    return legacyTotal > 0;
+  }
+
+  async deleteBook(id: number, adminId?: number, ipAddress?: string): Promise<void> {
     try {
+      // Fetch book data before deletion for audit trail
+      const book = await this.getBookById(id);
+      if (!book) {
+        throw new Error("Book not found");
+      }
+
+      // Delete related cart items
       await db.delete(cartItems).where(eq(cartItems.bookId, id));
 
+      // Delete the book
       const result = await db.delete(books).where(eq(books.id, id));
 
       if (result.rowCount === 0) {
         throw new Error("Book not found");
       }
+
+      // Log deletion to audit trail
+      await logAudit({
+        tableName: 'books',
+        recordId: id,
+        action: 'DELETE',
+        adminId,
+        oldData: book,
+        ipAddress,
+        notes: `Deleted book: ${book.title}`,
+      });
     } catch (error) {
       console.error("Error in deleteBook:", error);
       if (error instanceof Error) {
@@ -514,33 +808,89 @@ export class DatabaseStorage implements IStorage {
   async getSearchSuggestions(query: string): Promise<string[]> {
     const searchTerm = query.toLowerCase();
 
-    // Get unique suggestions from titles and authors
+    // Get unique suggestions from titles and authors with exact matches (in-stock only)
     const titleSuggestions = await db
       .selectDistinct({ value: books.title })
       .from(books)
-      .where(sql`LOWER(${books.title}) LIKE ${`%${searchTerm}%`}`)
-      .limit(5);
+      .where(and(sql`LOWER(${books.title}) LIKE ${`%${searchTerm}%`}`, sql`${books.stock} > 0`))
+      .limit(8);
 
     const authorSuggestions = await db
       .selectDistinct({ value: books.author })
       .from(books)
-      .where(sql`LOWER(${books.author}) LIKE ${`%${searchTerm}%`}`)
-      .limit(5);
+      .where(and(sql`LOWER(${books.author}) LIKE ${`%${searchTerm}%`}`, sql`${books.stock} > 0`))
+      .limit(8);
 
-    // Combine and deduplicate suggestions
-    const allSuggestions = [
+    // Combine exact match suggestions
+    const exactMatches = [
       ...titleSuggestions.map(s => s.value),
       ...authorSuggestions.map(s => s.value)
     ];
 
-    // Remove duplicates and return top 8 suggestions
-    const uniqueSuggestions: string[] = [];
-    for (const suggestion of allSuggestions) {
-      if (!uniqueSuggestions.includes(suggestion)) {
-        uniqueSuggestions.push(suggestion);
+    // Deduplicate exact matches
+    const uniqueExactMatches: string[] = [];
+    for (const suggestion of exactMatches) {
+      if (!uniqueExactMatches.includes(suggestion)) {
+        uniqueExactMatches.push(suggestion);
       }
     }
-    return uniqueSuggestions.slice(0, 8);
+
+    // If we have good exact matches, return them
+    if (uniqueExactMatches.length >= 5) {
+      return uniqueExactMatches.slice(0, 8);
+    }
+
+    // Only add fuzzy matches if we have very few exact matches
+    if (uniqueExactMatches.length < 2) {
+      console.log('Very few exact matches, adding fuzzy suggestions...');
+      
+      // Get titles and authors for fuzzy matching (in-stock only)
+      const allTitles = await db
+        .selectDistinct({ value: books.title })
+        .from(books)
+        .where(sql`${books.stock} > 0`)
+        .limit(250);
+      
+      const allAuthors = await db
+        .selectDistinct({ value: books.author })
+        .from(books)
+        .where(sql`${books.stock} > 0`)
+        .limit(250);
+
+      // Find fuzzy matches with balanced threshold
+      const fuzzyTitleMatches = findBestFuzzyMatches(
+        query,
+        allTitles.map(t => t.value),
+        5,
+        0.65 // Stricter threshold to avoid unrelated suggestions
+      );
+      
+      const fuzzyAuthorMatches = findBestFuzzyMatches(
+        query,
+        allAuthors.map(a => a.value),
+        3,
+        0.65
+      );
+
+      // Combine: exact matches first (highest priority), then fuzzy
+      const allSuggestions = [
+        ...uniqueExactMatches,
+        ...fuzzyTitleMatches,
+        ...fuzzyAuthorMatches
+      ];
+
+      // Remove duplicates and return top 8
+      const uniqueSuggestions: string[] = [];
+      for (const suggestion of allSuggestions) {
+        if (!uniqueSuggestions.includes(suggestion)) {
+          uniqueSuggestions.push(suggestion);
+        }
+      }
+      return uniqueSuggestions.slice(0, 8);
+    }
+
+    // Return exact matches if we have some (2-4 results)
+    return uniqueExactMatches.slice(0, 8);
   }
 
   // Order operations
@@ -639,10 +989,22 @@ export class DatabaseStorage implements IStorage {
       const [newOrder] = await db.insert(orders).values(order).returning();
       console.log("Order created with ID:", newOrder.id);
 
+      // Generate human-readable order number: BB-YYYYMMDD-XXXXXX
+      const now = newOrder.createdAt ? new Date(newOrder.createdAt) : new Date();
+      const datePart = now.toISOString().slice(0, 10).replace(/-/g, ""); // YYYYMMDD
+      const seqPart = String(newOrder.id).padStart(6, "0");
+      const generatedOrderNumber = `BB-${datePart}-${seqPart}`;
+      const [orderWithNumber] = await db
+        .update(orders)
+        .set({ orderNumber: generatedOrderNumber })
+        .where(eq(orders.id, newOrder.id))
+        .returning();
+      console.log("Order number assigned:", generatedOrderNumber);
+
       // Insert order items
       if (items.length > 0) {
         await db.insert(orderItems).values(
-          items.map((item) => ({ ...item, orderId: newOrder.id }))
+          items.map((item) => ({ ...item, orderId: orderWithNumber.id }))
         );
         console.log("Order items inserted successfully");
       }
@@ -659,7 +1021,7 @@ export class DatabaseStorage implements IStorage {
       }
       console.log("Book stock updated");
 
-      return newOrder;
+      return orderWithNumber;
     } catch (error) {
       console.error("Error creating order:", error);
       throw error;
@@ -1223,6 +1585,7 @@ export class DatabaseStorage implements IStorage {
             price: orderItems.price,
             title: books.title,
             author: books.author,
+            imageUrl: books.imageUrl,
           })
           .from(orderItems)
           .innerJoin(books, eq(orderItems.bookId, books.id))
@@ -1261,6 +1624,7 @@ export class DatabaseStorage implements IStorage {
             price: orderItems.price,
             title: books.title,
             author: books.author,
+            imageUrl: books.imageUrl,
           })
           .from(orderItems)
           .innerJoin(books, eq(orderItems.bookId, books.id))
@@ -1343,6 +1707,24 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(giftCategories).orderBy(giftCategories.sortOrder, giftCategories.name);
   }
 
+  async getDistinctGiftCategoryTypes(): Promise<string[]> {
+    const rows = await db.selectDistinct({ type: giftCategories.type }).from(giftCategories).orderBy(giftCategories.type);
+    return rows.map((r) => r.type);
+  }
+
+  async renameGiftCategoryType(oldType: string, newType: string): Promise<number> {
+    const result = await db
+      .update(giftCategories)
+      .set({ type: newType, updatedAt: new Date() })
+      .where(eq(giftCategories.type, oldType));
+    return result.rowCount ?? 0;
+  }
+
+  async deleteGiftCategoryType(type: string): Promise<number> {
+    const result = await db.delete(giftCategories).where(eq(giftCategories.type, type));
+    return result.rowCount ?? 0;
+  }
+
   async getGiftCategoryById(id: number): Promise<GiftCategory | undefined> {
     const [category] = await db.select().from(giftCategories).where(eq(giftCategories.id, id));
     return category;
@@ -1362,51 +1744,49 @@ export class DatabaseStorage implements IStorage {
   }
 
   async deleteGiftCategory(id: number): Promise<void> {
-    // First delete all gift items in this category
-    await db.delete(giftItems).where(eq(giftItems.categoryId, id));
-    // Then delete the category
+    // No need to delete gift items anymore - categories are the products
     await db.delete(giftCategories).where(eq(giftCategories.id, id));
   }
 
-  // Gift Items Methods
-  async getGiftItems(categoryId?: number): Promise<GiftItem[]> {
-    if (categoryId) {
-      return await db.select().from(giftItems)
-        .where(eq(giftItems.categoryId, categoryId))
-        .orderBy(giftItems.sortOrder, giftItems.name);
-    }
-    return await db.select().from(giftItems).orderBy(giftItems.sortOrder, giftItems.name);
-  }
+  // Gift Items Methods - DEPRECATED (commented out, using categories directly)
+  // async getGiftItems(categoryId?: number): Promise<GiftItem[]> {
+  //   if (categoryId) {
+  //     return await db.select().from(giftItems)
+  //       .where(eq(giftItems.categoryId, categoryId))
+  //       .orderBy(giftItems.sortOrder, giftItems.name);
+  //   }
+  //   return await db.select().from(giftItems).orderBy(giftItems.sortOrder, giftItems.name);
+  // }
 
-  async getGiftItemById(id: number): Promise<GiftItem | undefined> {
-    const [item] = await db.select().from(giftItems).where(eq(giftItems.id, id));
-    return item;
-  }
+  // async getGiftItemById(id: number): Promise<GiftItem | undefined> {
+  //   const [item] = await db.select().from(giftItems).where(eq(giftItems.id, id));
+  //   return item;
+  // }
 
-  async createGiftItem(itemData: InsertGiftItem): Promise<GiftItem> {
-    const [item] = await db.insert(giftItems).values(itemData).returning();
-    return item;
-  }
+  // async createGiftItem(itemData: InsertGiftItem): Promise<GiftItem> {
+  //   const [item] = await db.insert(giftItems).values(itemData).returning();
+  //   return item;
+  // }
 
-  async updateGiftItem(id: number, itemData: Partial<InsertGiftItem>): Promise<GiftItem> {
-    const [item] = await db.update(giftItems)
-      .set({ ...itemData, updatedAt: new Date() })
-      .where(eq(giftItems.id, id))
-      .returning();
-    return item;
-  }
+  // async updateGiftItem(id: number, itemData: Partial<InsertGiftItem>): Promise<GiftItem> {
+  //   const [item] = await db.update(giftItems)
+  //     .set({ ...itemData, updatedAt: new Date() })
+  //     .where(eq(giftItems.id, id))
+  //     .returning();
+  //   return item;
+  // }
 
-  async deleteGiftItem(id: number): Promise<void> {
-    await db.delete(giftItems).where(eq(giftItems.id, id));
-  }
+  // async deleteGiftItem(id: number): Promise<void> {
+  //   await db.delete(giftItems).where(eq(giftItems.id, id));
+  // }
 
-  async updateGiftItemOrder(items: { id: number; sortOrder: number }[]): Promise<void> {
-    for (const item of items) {
-      await db.update(giftItems)
-        .set({ sortOrder: item.sortOrder, updatedAt: new Date() })
-        .where(eq(giftItems.id, item.id));
-    }
-  }
+  // async updateGiftItemOrder(items: { id: number; sortOrder: number }[]): Promise<void> {
+  //   for (const item of items) {
+  //     await db.update(giftItems)
+  //       .set({ sortOrder: item.sortOrder, updatedAt: new Date() })
+  //       .where(eq(giftItems.id, item.id));
+  //   }
+  // }
 
   // Coupon Methods
   async getCoupons(): Promise<Coupon[]> {
@@ -1445,11 +1825,29 @@ export class DatabaseStorage implements IStorage {
     return coupon;
   }
 
-  async deleteCoupon(id: number): Promise<void> {
+  async deleteCoupon(id: number, adminId?: number, ipAddress?: string): Promise<void> {
+    // Fetch coupon before deletion for audit trail
+    const [coupon] = await db.select().from(coupons).where(eq(coupons.id, id));
+    
+    if (!coupon) {
+      throw new Error("Coupon not found");
+    }
+
     // First delete all usages
     await db.delete(couponUsages).where(eq(couponUsages.couponId, id));
     // Then delete the coupon
     await db.delete(coupons).where(eq(coupons.id, id));
+
+    // Log deletion to audit trail
+    await logAudit({
+      tableName: 'coupons',
+      recordId: id,
+      action: 'DELETE',
+      adminId,
+      oldData: coupon,
+      ipAddress,
+      notes: `Deleted coupon: ${coupon.code}`,
+    });
   }
 
   async validateCoupon(code: string, customerEmail: string, orderAmount: number): Promise<{
@@ -1620,9 +2018,35 @@ export class DatabaseStorage implements IStorage {
 
   // Banner storage
   async createBanner(data: InsertBanner): Promise<Banner> {
-    // Use Drizzle ORM for insert
+    // Find all existing rows for this page_type, ordered newest first
+    const existing = await db.select({ id: banners.id })
+      .from(banners)
+      .where(eq(banners.page_type, data.page_type))
+      .orderBy(desc(banners.created_at));
+
+    if (existing.length > 0) {
+      // Update the newest row in place
+      const [banner] = await db.update(banners)
+        .set({
+          image_urls: data.image_urls,
+          link_urls: data.link_urls ?? null,
+          is_active: data.is_active ?? true,
+        })
+        .where(eq(banners.id, existing[0].id))
+        .returning();
+
+      // Delete all older duplicate rows for this page_type
+      if (existing.length > 1) {
+        const oldIds = existing.slice(1).map(r => r.id);
+        await db.delete(banners).where(inArray(banners.id, oldIds));
+      }
+
+      return banner;
+    }
+
     const [banner] = await db.insert(banners).values({
       image_urls: data.image_urls,
+      link_urls: data.link_urls ?? null,
       page_type: data.page_type,
       is_active: data.is_active ?? true,
     }).returning();
@@ -1635,9 +2059,11 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getBannersByPageType(pageType: string): Promise<Banner[]> {
+    // Return only the single most-recent banner row for this page type
     return await db.select().from(banners)
       .where(eq(banners.page_type, pageType))
-      .orderBy(desc(banners.created_at));
+      .orderBy(desc(banners.created_at))
+      .limit(1);
   }
 
   async getAllBannerPageTypes(): Promise<string[]> {
@@ -1658,6 +2084,7 @@ export class DatabaseStorage implements IStorage {
         userId: giftCart.userId,
         giftCategoryId: giftCart.giftCategoryId,
         engraving: giftCart.engrave,
+        engravingMessage: giftCart.engravingMessage,
         createdAt: giftCart.addedAt,
         category: {
           id: giftCategories.id,
@@ -1677,6 +2104,7 @@ export class DatabaseStorage implements IStorage {
       userId: row.userId,
       giftCategoryId: row.giftCategoryId,
       engraving: row.engraving,
+      engravingMessage: row.engravingMessage,
       createdAt: row.createdAt,
       category: row.category,
       imageUrl: row.category?.imageUrl || null,
@@ -1696,6 +2124,21 @@ export class DatabaseStorage implements IStorage {
   async removeForUser(userId: string) {
     const [deletedGift] = await db.delete(giftCart).where(eq(giftCart.userId, userId)).returning();
     return deletedGift;
+  }
+
+  async deleteUserAccount(userId: string): Promise<void> {
+    // 1. Delete rows with NOT NULL FK to users
+    await db.delete(cartItems).where(eq(cartItems.userId, userId));
+    await db.delete(wishlistItems).where(eq(wishlistItems.userId, userId));
+    await db.delete(giftCart).where(eq(giftCart.userId, userId));
+
+    // 2. Null-out nullable FKs so business records are preserved
+    await db.update(orders).set({ userId: null }).where(eq(orders.userId, userId));
+    await db.update(returnRequests).set({ userId: null }).where(eq(returnRequests.userId, userId));
+    await db.update(couponUsages).set({ userId: null }).where(eq(couponUsages.userId, userId));
+
+    // 3. Delete the user record
+    await db.delete(users).where(eq(users.id, userId));
   }
 
 }

@@ -3,29 +3,53 @@ import { createServer, type Server } from "http";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import crypto from "crypto";
+import bcrypt from "bcrypt";
+import rateLimit from "express-rate-limit";
 import { storage } from "./storage";
 import { setupAuth, isAuthenticated } from "./replitAuth";
 import { requireAdminAuth } from "./adminAuth";
+import { passport } from "./oauthService";
 import { BookImporter } from "./bookImporter";
-import { sendOrderConfirmationEmail, sendStatusUpdateEmail, testEmailConfiguration, sendEmail, sendWelcomeEmail, sendNewsletterConfirmationEmail } from "./emailService";
+import { sendOrderConfirmationEmail, sendStatusUpdateEmail, sendOrderCancellationEmail, testEmailConfiguration, testZohoConnection, sendEmail, sendWelcomeEmail, sendNewsletterConfirmationEmail, sendPaymentFailedEmail, sendReturnRequestEmail, sendContactReplyEmail } from "./emailService";
 import { CloudinaryService } from "./cloudinaryService";
 import { generateSitemap, generateRobotsTxt } from "./seo";
+import { generateGoogleProductFeed, generateGoogleProductFeedCSV } from "./productFeed";
+import {
+  getOrCreateSession,
+  trackPageView,
+  trackEvent,
+  updateSessionHeartbeat,
+  getAnalyticsOverview,
+  getRealTimeVisitors,
+  getDailyStats,
+  getEventAnalytics,
+  getVisitorsList,
+  getVisitorDetail,
+  getUserAnalytics,
+  getActiveLoggedInUsers,
+  getGroupedVisitors
+} from "./analyticsService";
+import { cleanupOldAnalytics, getAnalyticsDbStats } from "./analyticsCleanup";
 import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
 import { parse } from "csv-parse/sync";
 import { stringify } from "csv-stringify/sync";
 import {
   insertBookSchema,
   insertCategorySchema,
+  insertSubCategorySchema,
   insertContactMessageSchema,
   insertCartItemSchema,
   insertGiftCategorySchema,
-  insertGiftItemSchema,
+  // insertGiftItemSchema, // DEPRECATED - using categories directly
   insertCouponSchema,
   insertBookRequestSchema,
   insertBannerSchemaDrizzle
 } from "@shared/schema";
 import { z } from "zod";
+import { is } from "drizzle-orm";
 
 // Configure multer for file uploads
 const upload = multer({
@@ -70,6 +94,8 @@ function getRefundProcessingTime(refundMethod: string): string {
       return '3-5 business days';
     case 'razorpay':
       return '5-7 business days';
+    case 'stripe':
+      return '5-10 business days';
     case 'bank_transfer':
       return '7-10 business days';
     default:
@@ -90,95 +116,351 @@ async function sendRefundConfirmationEmail(data: {
   estimatedProcessingTime: string;
 }): Promise<boolean> {
   try {
-    const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-          <meta charset="UTF-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <title>Refund Confirmation - A2Z BOOKSHOP</title>
-          <style>
-              body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px; }
-              .header { background: linear-gradient(135deg, #dc2626, #b91c1c); color: white; padding: 30px; text-align: center; border-radius: 10px 10px 0 0; }
-              .content { background: #f8f9fa; padding: 30px; border-radius: 0 0 10px 10px; }
-              .refund-details { background: white; padding: 20px; border-radius: 8px; border-left: 4px solid #22c55e; margin: 20px 0; }
-              .amount { font-size: 24px; font-weight: bold; color: #22c55e; }
-              .status { padding: 8px 16px; border-radius: 20px; font-weight: bold; display: inline-block; margin: 10px 0; }
-              .status.completed { background: #dcfce7; color: #16a34a; }
-              .status.pending { background: #fef3c7; color: #d97706; }
-              .footer { text-align: center; padding: 20px; font-size: 14px; color: #666; }
-              .website-link { color: #dc2626; text-decoration: none; font-weight: bold; }
-              .contact-info { background: #f1f5f9; padding: 15px; border-radius: 8px; margin: 20px 0; }
-              @media (max-width: 600px) {
-                  body { padding: 10px; }
-                  .header, .content { padding: 20px; }
-              }
-          </style>
-      </head>
-      <body>
-          <div class="header">
-              <h1>A<span style="color: #dc2626;">2</span>Z BOOKSHOP</h1>
-              <h2>Refund Confirmation</h2>
-          </div>
-          
-          <div class="content">
-              <p>Dear ${data.customerName},</p>
-              
-              <p>Great news! Your refund has been processed successfully.</p>
-              
-              <div class="refund-details">
-                  <h3>Refund Details</h3>
-                  <p><strong>Order ID:</strong> #${data.orderId}</p>
-                  <p><strong>Return Request ID:</strong> #${data.returnRequestId}</p>
-                  <p><strong>Refund Amount:</strong> <span class="amount">$${data.refundAmount}</span></p>
-                  <p><strong>Refund Method:</strong> ${data.refundMethod.charAt(0).toUpperCase() + data.refundMethod.slice(1).replace('_', ' ')}</p>
-                  ${data.refundTransactionId ? `<p><strong>Transaction ID:</strong> ${data.refundTransactionId}</p>` : ''}
-                  <p><strong>Status:</strong> <span class="status ${data.refundStatus}">${data.refundStatus.charAt(0).toUpperCase() + data.refundStatus.slice(1)}</span></p>
-                  <p><strong>Processing Time:</strong> ${data.estimatedProcessingTime}</p>
-              </div>
-              
-              <div class="contact-info">
-                  <h3>What happens next?</h3>
-                  ${data.refundStatus === 'completed' ?
-        `<p>Your refund has been processed and will appear in your original payment method within ${data.estimatedProcessingTime}.</p>` :
-        `<p>Your refund is being processed and will be completed within ${data.estimatedProcessingTime}.</p>`
+    const methodLabel = data.refundMethod.charAt(0).toUpperCase() + data.refundMethod.slice(1).replace(/_/g, ' ');
+    const statusLabel = data.refundStatus === 'completed' ? 'Completed' : 'Processing';
+    const isCompleted = data.refundStatus === 'completed';
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="x-apple-disable-message-reformatting">
+  <title>Refund Processed — A2Z BOOKSHOP</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:'Segoe UI',Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;">
+
+          <!-- HEADER -->
+          <tr>
+            <td style="background:linear-gradient(135deg,#064e3b 0%,#065f46 50%,#047857 100%);border-radius:16px 16px 0 0;padding:48px 40px 36px;text-align:center;">
+              <p style="margin:0 0 8px;font-size:11px;font-weight:700;letter-spacing:4px;text-transform:uppercase;color:#6ee7b7;">A2Z BOOKSHOP</p>
+              <h1 style="margin:0 0 10px;font-size:30px;font-weight:800;color:#ffffff;line-height:1.25;">Refund ${isCompleted ? 'Processed' : 'Initiated'}</h1>
+              <p style="margin:0;font-size:15px;color:#a7f3d0;line-height:1.55;">Your refund has been ${isCompleted ? 'successfully processed' : 'initiated and is being processed'}.</p>
+            </td>
+          </tr>
+
+          <!-- COLOUR BAR -->
+          <tr>
+            <td style="height:4px;background:linear-gradient(90deg,#10b981,#34d399,#6ee7b7);"></td>
+          </tr>
+
+          <!-- META BADGES -->
+          <tr>
+            <td style="background:#ffffff;padding:24px 40px;border-bottom:1px solid #d1fae5;">
+              <table width="100%" cellpadding="0" cellspacing="0">
+                <tr>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Order ID</span>
+                    <span style="display:block;font-size:15px;font-weight:700;color:#0f172a;">#${data.orderId}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Return Request</span>
+                    <span style="display:block;font-size:15px;font-weight:700;color:#0f172a;">#${data.returnRequestId}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Status</span>
+                    <span style="display:inline-block;background:${isCompleted ? '#d1fae5' : '#fef3c7'};color:${isCompleted ? '#065f46' : '#92400e'};border:1.5px solid ${isCompleted ? '#6ee7b7' : '#fcd34d'};padding:5px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${statusLabel}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Refund Amount</span>
+                    <span style="display:block;font-size:16px;font-weight:800;color:#059669;">\$${data.refundAmount}</span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- BODY -->
+          <tr>
+            <td style="background:#ffffff;padding:32px 40px 8px;">
+              <p style="margin:0 0 6px;font-size:18px;font-weight:700;color:#0f172a;">Hi, ${data.customerName}!</p>
+              <p style="margin:0 0 28px;font-size:14px;color:#475569;line-height:1.75;">
+                ${isCompleted
+        ? `Your refund of <strong>\$${data.refundAmount}</strong> has been successfully processed to your <strong>${methodLabel}</strong> account. Please allow up to <strong>${data.estimatedProcessingTime}</strong> for the amount to appear.`
+        : `Your refund of <strong>\$${data.refundAmount}</strong> has been initiated via <strong>${methodLabel}</strong>. It will be completed within <strong>${data.estimatedProcessingTime}</strong>.`
       }
-                  <p>You'll receive the refund in the same payment method you used for the original purchase.</p>
+              </p>
+
+              <!-- Refund details table -->
+              <p style="margin:0 0 12px;font-size:11px;font-weight:700;letter-spacing:2.5px;text-transform:uppercase;color:#64748b;">Refund Details</p>
+              <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:4px 24px;margin-bottom:28px;">
+                <table width="100%" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td style="padding:11px 0;font-size:14px;color:#64748b;border-bottom:1px solid #e2e8f0;">Refund Method</td>
+                    <td style="padding:11px 0;font-size:14px;font-weight:600;color:#0f172a;text-align:right;border-bottom:1px solid #e2e8f0;">${methodLabel}</td>
+                  </tr>
+                  ${data.refundTransactionId ? `
+                  <tr>
+                    <td style="padding:11px 0;font-size:14px;color:#64748b;border-bottom:1px solid #e2e8f0;">Transaction ID</td>
+                    <td style="padding:11px 0;font-size:13px;font-weight:600;color:#0f172a;text-align:right;border-bottom:1px solid #e2e8f0;font-family:monospace;">${data.refundTransactionId}</td>
+                  </tr>` : ''}
+                  <tr>
+                    <td style="padding:11px 0;font-size:14px;color:#64748b;border-bottom:1px solid #e2e8f0;">Processing Time</td>
+                    <td style="padding:11px 0;font-size:14px;font-weight:600;color:#0f172a;text-align:right;border-bottom:1px solid #e2e8f0;">${data.estimatedProcessingTime}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:14px 0 11px;font-size:16px;font-weight:800;color:#0f172a;">Total Refund</td>
+                    <td style="padding:14px 0 11px;font-size:16px;font-weight:800;color:#059669;text-align:right;">\$${data.refundAmount}</td>
+                  </tr>
+                </table>
               </div>
-              
-              <div class="contact-info">
-                  <h3>Need Help?</h3>
-                  <p>If you have any questions about your refund, please contact our customer support team.</p>
-                  <p>📧 Email: support@a2zbookshop.com</p>
-                  <p>📧 Email: a2zbookshopglobal@gmail.com</p>
-                  <p>🌐 Website: <a href="https://a2zbookshop.com" class="website-link">a2zbookshop.com</a></p>
-              </div>
-              
-              <p>Thank you for choosing A2Z BOOKSHOP. We appreciate your business!</p>
-          </div>
-          
-          <div class="footer">
-              <p>© 2025 A2Z BOOKSHOP. All rights reserved.</p>
-              <p>Visit us at <a href="https://a2zbookshop.com" class="website-link">a2zbookshop.com</a> | <a href="https://www.a2zbookshop.com" class="website-link">www.a2zbookshop.com</a></p>
-          </div>
-      </body>
-      </html>
-    `;
+
+              <!-- What happens next -->
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:#f0fdf4;border-left:4px solid #10b981;border-radius:0 12px 12px 0;margin-bottom:28px;">
+                <tr>
+                  <td style="padding:20px 24px;">
+                    <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#065f46;">What Happens Next?</p>
+                    <p style="margin:0 0 6px;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; The refund will appear in your <strong>${methodLabel}</strong> account within <strong>${data.estimatedProcessingTime}</strong>.</p>
+                    <p style="margin:0 0 6px;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; Banking processing times may vary depending on your provider.</p>
+                    <p style="margin:0;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; For queries, contact us at <a href="mailto:support@a2zbookshop.com" style="color:#059669;text-decoration:none;">support@a2zbookshop.com</a></p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- FOOTER -->
+          <tr>
+            <td style="background:#1e293b;border-radius:0 0 16px 16px;padding:28px 40px;text-align:center;">
+              <p style="margin:0 0 4px;font-size:13px;font-weight:700;color:#f8fafc;letter-spacing:2px;text-transform:uppercase;">A2Z BOOKSHOP</p>
+              <p style="margin:0 0 12px;font-size:12px;color:#94a3b8;">Your one-stop destination for books worldwide</p>
+              <p style="margin:0;font-size:11px;color:#64748b;line-height:1.7;">
+                Questions? Email us at <a href="mailto:support@a2zbookshop.com" style="color:#60a5fa;text-decoration:none;">support@a2zbookshop.com</a><br>
+                &copy; ${new Date().getFullYear()} A2Z BOOKSHOP. All rights reserved.
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 
     return await sendEmail({
       to: data.customerEmail,
-      from: 'orders@a2zbookshop.com',
-      subject: `Refund Confirmation - Order #${data.orderId} - A2Z BOOKSHOP`,
+      subject: `Refund ${isCompleted ? 'Processed' : 'Initiated'} — Order #${data.orderId} | A2Z BOOKSHOP`,
       html,
-      text: `Dear ${data.customerName},\n\nYour refund has been processed successfully.\n\nRefund Details:\n- Order ID: #${data.orderId}\n- Return Request ID: #${data.returnRequestId}\n- Refund Amount: $${data.refundAmount}\n- Refund Method: ${data.refundMethod}\n- Status: ${data.refundStatus}\n- Processing Time: ${data.estimatedProcessingTime}\n\nThank you for choosing A2Z BOOKSHOP!\n\nBest regards,\nA2Z BOOKSHOP Team`
+      text: `Hi ${data.customerName}, your refund of $${data.refundAmount} for Order #${data.orderId} has been ${isCompleted ? 'processed' : 'initiated'} via ${methodLabel}. Processing time: ${data.estimatedProcessingTime}. For help, contact support@a2zbookshop.com`,
+      emailType: 'support',
     });
   } catch (error) {
     console.error('Error sending refund confirmation email:', error);
     return false;
   }
 }
+async function sendReturnStatusUpdateEmail(data: {
+  customerEmail: string;
+  customerName: string;
+  orderId: number;
+  returnRequestId: number;
+  returnRequestNumber: string;
+  newStatus: string;
+  adminNotes?: string;
+  totalRefundAmount: string;
+}): Promise<boolean> {
+  try {
+    const statusLabels: Record<string, string> = {
+      pending: 'Pending Review',
+      approved: 'Approved',
+      rejected: 'Rejected',
+      refund_processed: 'Refund Processed',
+    };
+
+    type StatusKey = 'pending' | 'approved' | 'rejected' | 'refund_processed';
+
+    const headerGradients: Record<StatusKey, string> = {
+      pending: 'linear-gradient(135deg,#92400e 0%,#b45309 50%,#d97706 100%)',
+      approved: 'linear-gradient(135deg,#064e3b 0%,#065f46 50%,#047857 100%)',
+      rejected: 'linear-gradient(135deg,#7f1d1d 0%,#b91c1c 55%,#dc2626 100%)',
+      refund_processed: 'linear-gradient(135deg,#1e3a5f 0%,#1d4ed8 55%,#3b82f6 100%)',
+    };
+    const badgeStyles: Record<StatusKey, { bg: string; text: string; border: string }> = {
+      pending: { bg: '#fef3c7', text: '#92400e', border: '#fcd34d' },
+      approved: { bg: '#d1fae5', text: '#065f46', border: '#6ee7b7' },
+      rejected: { bg: '#fee2e2', text: '#991b1b', border: '#fca5a5' },
+      refund_processed: { bg: '#dbeafe', text: '#1e40af', border: '#93c5fd' },
+    };
+    const accentColours: Record<StatusKey, { bar: string; border: string; title: string }> = {
+      pending: { bar: 'linear-gradient(90deg,#f59e0b,#fbbf24,#fde68a)', border: '#f59e0b', title: '#92400e' },
+      approved: { bar: 'linear-gradient(90deg,#10b981,#34d399,#6ee7b7)', border: '#10b981', title: '#065f46' },
+      rejected: { bar: 'linear-gradient(90deg,#ef4444,#f87171,#fca5a5)', border: '#ef4444', title: '#991b1b' },
+      refund_processed: { bar: 'linear-gradient(90deg,#3b82f6,#60a5fa,#93c5fd)', border: '#3b82f6', title: '#1e40af' },
+    };
+    const bodyMessages: Record<StatusKey, string> = {
+      pending: 'We have received your return request and our team is currently reviewing it. We will notify you once a decision has been made — usually within 2–3 business days.',
+      approved: `Great news! Your return request has been approved. We will process your refund of <strong>$${data.totalRefundAmount}</strong> shortly. You will receive a separate confirmation once the refund has been issued.`,
+      rejected: 'After carefully reviewing your return request, we are unable to process it at this time. Please see the notes below for more details, or contact our support team if you have questions.',
+      refund_processed: `Your refund of <strong>$${data.totalRefundAmount}</strong> has been successfully processed. Please allow 5–10 business days for the amount to appear in your original payment method.`,
+    };
+
+    const statusKey = (data.newStatus.toLowerCase() in headerGradients ? data.newStatus.toLowerCase() : 'pending') as StatusKey;
+    const label = statusLabels[statusKey] ?? data.newStatus;
+    const gradient = headerGradients[statusKey];
+    const badge = badgeStyles[statusKey];
+    const accent = accentColours[statusKey];
+    const bodyText = bodyMessages[statusKey] ?? 'There has been an update to your return request.';
+
+    const returnRequestUpdateHtml =
+      `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="x-apple-disable-message-reformatting">
+  <title>Return Request Update — A2Z BOOKSHOP</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:'Segoe UI',Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;">
+
+          <!-- HEADER -->
+          <tr>
+            <td style="background:${gradient};border-radius:16px 16px 0 0;padding:48px 40px 36px;text-align:center;">
+              <p style="margin:0 0 8px;font-size:11px;font-weight:700;letter-spacing:4px;text-transform:uppercase;color:rgba(255,255,255,0.7);">A2Z BOOKSHOP</p>
+              <h1 style="margin:0 0 10px;font-size:30px;font-weight:800;color:#ffffff;line-height:1.25;">Return Request Update</h1>
+              <p style="margin:0 0 18px;font-size:15px;color:rgba(255,255,255,0.8);line-height:1.55;">There's an update on your return request.</p>
+              <span style="display:inline-block;background:${badge.bg};color:${badge.text};border:1.5px solid ${badge.border};padding:6px 20px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${label}</span>
+            </td>
+          </tr>
+
+          <!-- COLOUR BAR -->
+          <tr>
+            <td style="height:4px;background:${accent.bar};"></td>
+          </tr>
+
+          <!-- META BADGES -->
+          <tr>
+            <td style="background:#ffffff;padding:24px 40px;border-bottom:1px solid #e2e8f0;">
+              <table width="100%" cellpadding="0" cellspacing="0">
+                <tr>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Request #</span>
+                    <span style="display:block;font-size:14px;font-weight:700;color:#1d4ed8;font-family:monospace;">${data.returnRequestNumber}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Order ID</span>
+                    <span style="display:block;font-size:15px;font-weight:700;color:#0f172a;">#${data.orderId}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Status</span>
+                    <span style="display:inline-block;background:${badge.bg};color:${badge.text};border:1.5px solid ${badge.border};padding:5px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${label}</span>
+                  </td>
+                  <td style="text-align:center;padding:0 8px;">
+                    <span style="display:block;font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#94a3b8;margin-bottom:5px;">Refund</span>
+                    <span style="display:block;font-size:15px;font-weight:800;color:#059669;">\$${data.totalRefundAmount}</span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- BODY -->
+          <tr>
+            <td style="background:#ffffff;padding:32px 40px 8px;">
+              <p style="margin:0 0 6px;font-size:18px;font-weight:700;color:#0f172a;">Hi, ${data.customerName}!</p>
+              <p style="margin:0 0 28px;font-size:14px;color:#475569;line-height:1.75;">${bodyText}</p>
+
+              <!-- Admin notes -->
+              ${data.adminNotes ? `
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:#fffbeb;border-left:4px solid #f59e0b;border-radius:0 12px 12px 0;margin-bottom:28px;">
+                <tr>
+                  <td style="padding:20px 24px;">
+                    <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#b45309;">Note from Our Team</p>
+                    <p style="margin:0;font-size:14px;color:#374151;line-height:1.7;">${data.adminNotes}</p>
+                  </td>
+                </tr>
+              </table>` : ''}
+
+              <!-- Next steps / contact -->
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:#eff6ff;border-left:4px solid ${accent.border};border-radius:0 12px 12px 0;margin-bottom:28px;">
+                <tr>
+                  <td style="padding:20px 24px;">
+                    <p style="margin:0 0 10px;font-size:14px;font-weight:700;color:${accent.title};">Need Help?</p>
+                    <p style="margin:0 0 6px;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; Quote your request number <strong>${data.returnRequestNumber}</strong> in all correspondence.</p>
+                    <p style="margin:0 0 6px;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; Email us at <a href="mailto:support@a2zbookshop.com" style="color:#1d4ed8;text-decoration:none;">support@a2zbookshop.com</a></p>
+                    <p style="margin:0;font-size:14px;color:#374151;line-height:1.7;">&#8226;&nbsp; Our team responds within 1–2 business days.</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- FOOTER -->
+          <tr>
+            <td style="background:#1e293b;border-radius:0 0 16px 16px;padding:28px 40px;text-align:center;">
+              <p style="margin:0 0 4px;font-size:13px;font-weight:700;color:#f8fafc;letter-spacing:2px;text-transform:uppercase;">A2Z BOOKSHOP</p>
+              <p style="margin:0 0 12px;font-size:12px;color:#94a3b8;">Your one-stop destination for books worldwide</p>
+              <p style="margin:0;font-size:11px;color:#64748b;line-height:1.7;">
+                Questions? Email us at <a href="mailto:support@a2zbookshop.com" style="color:#60a5fa;text-decoration:none;">support@a2zbookshop.com</a><br>
+                &copy; ${new Date().getFullYear()} A2Z BOOKSHOP. All rights reserved.
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    return await sendEmail({
+      to: data.customerEmail,
+      subject: `Return Request ${data.returnRequestNumber} — Status: ${label} | A2Z BOOKSHOP`,
+      html: returnRequestUpdateHtml,
+      text: `Hi ${data.customerName}, your return request ${data.returnRequestNumber} for Order #${data.orderId} has been updated to: ${label}.${data.adminNotes ? ` Note: ${data.adminNotes}` : ''} Refund amount: $${data.totalRefundAmount}. For help, contact support@a2zbookshop.com`,
+      emailType: 'support',
+    });
+  } catch (error) {
+    console.error('Error sending return status update email:', error);
+    return false;
+  }
+}
+
+// Rate limiters for sensitive auth endpoints
+const authRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many attempts, please try again later" },
+});
+
+const adminLoginRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many admin login attempts, please try again later" },
+});
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  // Helper function to safely get user ID from request
+  // Handles both OAuth users (user object directly) and Replit users (user.claims.sub)
+  const getUserId = (req: any): string | null => {
+    if (!req.user) return null;
+    
+    // OAuth users (Google/Facebook) have the user object directly
+    if (req.user.id && !req.user.claims) {
+      return req.user.id;
+    }
+    
+    // Replit users have claims.sub
+    if (req.user.claims && req.user.claims.sub) {
+      return req.user.claims.sub;
+    }
+    
+    return null;
+  };
+
   // Test Cloudinary connection on startup
   CloudinaryService.testConnection().then((success) => {
     if (success) {
@@ -188,6 +470,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   }).catch((error) => {
     console.error('Cloudinary test failed:', error);
+  });
+
+  // Test Zoho Mail connection on startup
+  testZohoConnection().catch((error) => {
+    console.error('Zoho Mail startup check failed:', error);
   });
 
   // SEO Routes - Should be before auth middleware
@@ -208,8 +495,377 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.send(robotsTxt);
   });
 
+  // Google Merchant Center Product Feed Routes
+  app.get('/product-feed.xml', async (req, res) => {
+    try {
+      const feed = await generateGoogleProductFeed({ includeOutOfStock: false });
+      res.header('Content-Type', 'application/rss+xml; charset=UTF-8');
+      res.header('Cache-Control', 'public, max-age=3600');
+      res.send(feed);
+    } catch (error) {
+      console.error('Error generating product feed (XML):', error);
+      res.status(500).send('Error generating product feed');
+    }
+  });
+
+  app.get('/product-feed.csv', async (req, res) => {
+    try {
+      const feed = await generateGoogleProductFeedCSV({ includeOutOfStock: false });
+      res.header('Content-Type', 'text/csv; charset=UTF-8');
+      res.header('Content-Disposition', 'attachment; filename="product-feed.csv"');
+      res.header('Cache-Control', 'public, max-age=3600');
+      res.send(feed);
+    } catch (error) {
+      console.error('Error generating product feed (CSV):', error);
+      res.status(500).send('Error generating product feed');
+    }
+  });
+
   // Auth middleware
   await setupAuth(app);
+
+  // OAuth Routes - Google and Facebook Authentication
+  // Google OAuth - Initiate
+  app.get('/api/auth/google', (req, res, next) => {
+    const redirect = (req.query.redirect as string) || '/';
+    // Store redirect in session
+    (req.session as any).oauthRedirect = redirect;
+    passport.authenticate('google', { 
+      scope: ['profile', 'email'] 
+    })(req, res, next);
+  });
+
+  // Google OAuth - Callback
+  app.get('/api/auth/google/callback',
+    // Capture oauthRedirect AND analyticsSessionId BEFORE passport.authenticate() calls
+    // session.regenerate(), which wipes all custom session keys.
+    (req: any, _res, next) => {
+      req._oauthRedirect = (req.session as any).oauthRedirect || '/';
+      req._analyticsSessionId = (req.session as any).analyticsSessionId;
+      next();
+    },
+    passport.authenticate('google', { failureRedirect: '/login?error=google_auth_failed' }),
+    (req: any, res) => {
+      // Transfer guest cart items after successful Google login
+      const guestCartItems = (req.session as any).cartItems || [];
+      if (guestCartItems.length > 0 && req.user) {
+        const userId = req.user.id;
+        Promise.all(guestCartItems.map((guestItem: any) =>
+          storage.addToCart({
+            userId: userId,
+            bookId: guestItem.bookId,
+            quantity: guestItem.quantity
+          })
+        )).catch((error) => {
+          console.error('Error transferring guest cart after Google login:', error);
+        });
+        // Clear guest cart from session
+        (req.session as any).cartItems = [];
+      }
+
+      // Passport 0.7 regenerates the session on logIn(), so we also stamp the
+      // userId/isCustomerAuth keys directly — these are checked first in
+      // /api/auth/user and are 100% reliable regardless of deserializer order.
+      if (req.user?.id) {
+        (req.session as any).userId = req.user.id;
+        (req.session as any).isCustomerAuth = true;
+        console.log('[Google OAuth] ✅ user set on session:', req.user.id);
+      } else {
+        console.log('[Google OAuth] ❌ req.user missing after passport.authenticate:', req.user);
+      }
+
+      // Restore analytics session ID so the existing guest session is reused rather than
+      // creating a new one — prevents the same person appearing as 2 visitors in real-time.
+      if (req._analyticsSessionId) {
+        (req.session as any).analyticsSessionId = req._analyticsSessionId;
+      }
+
+      // Use redirect URL captured before session.regenerate() wiped it
+      const redirectUrl = req._oauthRedirect || '/';
+      req.session.save((err) => {
+        if (err) console.error('[Google OAuth] ❌ Session save error:', err);
+        else console.log('[Google OAuth] ✅ Session saved, redirecting to /auth-callback');
+        const safe = redirectUrl.startsWith('/') ? redirectUrl : '/';
+        res.redirect(`/auth-callback?to=${encodeURIComponent(safe)}`);
+      });
+    }
+  );
+
+  // Facebook OAuth - Initiate
+  app.get('/api/auth/facebook', (req, res, next) => {
+    const redirect = (req.query.redirect as string) || '/';
+    // Store redirect in session
+    (req.session as any).oauthRedirect = redirect;
+    passport.authenticate('facebook', { 
+      scope: ['email'] 
+    })(req, res, next);
+  });
+
+  // Facebook OAuth - Callback
+  app.get('/api/auth/facebook/callback',
+    // Capture oauthRedirect AND analyticsSessionId BEFORE passport.authenticate() calls
+    // session.regenerate(), which wipes all custom session keys.
+    (req: any, _res, next) => {
+      req._oauthRedirect = (req.session as any).oauthRedirect || '/';
+      req._analyticsSessionId = (req.session as any).analyticsSessionId;
+      next();
+    },
+    passport.authenticate('facebook', { failureRedirect: '/login?error=facebook_auth_failed' }),
+    (req: any, res) => {
+      // Transfer guest cart items after successful Facebook login
+      const guestCartItems = (req.session as any).cartItems || [];
+      if (guestCartItems.length > 0 && req.user) {
+        const userId = req.user.id;
+        Promise.all(guestCartItems.map((guestItem: any) =>
+          storage.addToCart({
+            userId: userId,
+            bookId: guestItem.bookId,
+            quantity: guestItem.quantity
+          })
+        )).catch((error) => {
+          console.error('Error transferring guest cart after Facebook login:', error);
+        });
+        // Clear guest cart from session
+        (req.session as any).cartItems = [];
+      }
+
+      // Passport 0.7 regenerates the session on logIn(), so we also stamp the
+      // userId/isCustomerAuth keys directly — these are checked first in
+      // /api/auth/user and are 100% reliable regardless of deserializer order.
+      if (req.user?.id) {
+        (req.session as any).userId = req.user.id;
+        (req.session as any).isCustomerAuth = true;
+        console.log('[FB OAuth] ✅ user set on session:', req.user.id);
+      } else {
+        console.log('[FB OAuth] ❌ req.user is missing after passport.authenticate:', req.user);
+      }
+
+      // Restore analytics session ID so the existing guest session is reused rather than
+      // creating a new one — prevents the same person appearing as 2 visitors in real-time.
+      if (req._analyticsSessionId) {
+        (req.session as any).analyticsSessionId = req._analyticsSessionId;
+      }
+
+      // Use redirect URL captured before session.regenerate() wiped it
+      const redirectUrl = req._oauthRedirect || '/';
+      req.session.save((err) => {
+        if (err) console.error('[FB OAuth] ❌ Session save error:', err);
+        else console.log('[FB OAuth] ✅ Session saved, redirecting to /auth-callback');
+        const safe = redirectUrl.startsWith('/') ? redirectUrl : '/';
+        res.redirect(`/auth-callback?to=${encodeURIComponent(safe)}`);
+      });
+    }
+  );
+
+  // Analytics tracking middleware - tracks only actual page routes
+  app.use(async (req: any, res, next) => {
+    // Filter out bot/scanner requests probing for WordPress and other CMS vulnerabilities
+    const isBotProbe =
+      /\.(php|asp|aspx|jsp|cgi|env|git|sql|bak|old|orig|swp)$/i.test(req.path) ||
+      /wp-admin|wp-login|wp-content|wp-includes|xmlrpc|wp-json/i.test(req.path) ||
+      /phpmyadmin|adminer|administrator|joomla|drupal|magento/i.test(req.path) ||
+      /\.well-known\/security/i.test(req.path);
+
+    // Only track actual user-facing pages, not development/build files or assets
+    const shouldTrack =
+      !isBotProbe &&
+      !req.path.startsWith('/api') &&
+      !req.path.startsWith('/uploads') &&
+      !req.path.startsWith('/attached_assets') &&
+      !req.path.startsWith('/src') &&
+      !req.path.startsWith('/@') &&
+      !req.path.startsWith('/node_modules') &&
+      !req.path.includes('__vite') &&
+      !req.path.match(/\.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|map|json|txt|xml)$/) &&
+      req.method === 'GET' && // Only track GET requests (page views)
+      req.headers.accept?.includes('text/html'); // Only track HTML page requests
+
+    if (shouldTrack) {
+      try {
+        const sessionId = await getOrCreateSession(req);
+        await trackPageView(req, sessionId);
+      } catch (error) {
+        console.error('Analytics tracking error:', error);
+        // Don't block the request if analytics fails
+      }
+    }
+    next();
+  });
+
+  // Analytics API endpoints
+  app.get('/api/analytics/overview', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+
+      const overview = await getAnalyticsOverview(startDate, endDate);
+      res.json(overview);
+    } catch (error) {
+      console.error('Error fetching analytics overview:', error);
+      res.status(500).json({ message: 'Failed to fetch analytics' });
+    }
+  });
+
+  app.get('/api/analytics/realtime', requireAdminAuth, async (req: any, res) => {
+    try {
+      const realtime = await getRealTimeVisitors();
+      res.json(realtime);
+    } catch (error) {
+      console.error('Error fetching realtime analytics:', error);
+      res.status(500).json({ message: 'Failed to fetch realtime analytics' });
+    }
+  });
+
+  app.get('/api/analytics/daily', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+
+      const daily = await getDailyStats(startDate, endDate);
+      res.json(daily);
+    } catch (error) {
+      console.error('Error fetching daily stats:', error);
+      res.status(500).json({ message: 'Failed to fetch daily stats' });
+    }
+  });
+
+  app.get('/api/analytics/events', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+
+      const events = await getEventAnalytics(startDate, endDate);
+      res.json(events);
+    } catch (error) {
+      console.error('Error fetching event analytics:', error);
+      res.status(500).json({ message: 'Failed to fetch event analytics' });
+    }
+  });
+
+  // Heartbeat: SPA clients call this periodically to keep session alive & backfill userId + location
+  app.post('/api/analytics/heartbeat', async (req: any, res) => {
+    try {
+      const { currentPage, country, city } = req.body || {};
+      // Inject client-detected location so analyticsService can persist it
+      if (country) {
+        req.userLocation = { country, city: city || null };
+      }
+      await updateSessionHeartbeat(req, currentPage);
+      res.json({ ok: true });
+    } catch (error) {
+      // Silently ignore — never block the client
+      res.json({ ok: false });
+    }
+  });
+
+  // Track custom events
+  app.post('/api/analytics/track', async (req: any, res) => {
+    try {
+      const { eventType, eventCategory, eventData, pagePath } = req.body;
+      const sessionId = await getOrCreateSession(req);
+      const userId = req.user?.id || (req.session as any).userId;
+
+      await trackEvent(sessionId, eventType, eventCategory, eventData, userId, pagePath);
+      res.json({ success: true });
+    } catch (error) {
+      console.error('Error tracking event:', error);
+      res.status(500).json({ message: 'Failed to track event' });
+    }
+  });
+
+  // Get visitors grouped by identity (user or guest IP)
+  app.get('/api/analytics/grouped-visitors', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+      const limit = req.query.limit ? (parseInt(req.query.limit as string) || 200) : 200;
+
+      const grouped = await getGroupedVisitors(startDate, endDate, limit);
+      res.json(grouped);
+    } catch (error) {
+      console.error('Error fetching grouped visitors:', error);
+      res.status(500).json({ message: 'Failed to fetch grouped visitors' });
+    }
+  });
+
+  // Get analytics grouped by logged-in user
+  app.get('/api/analytics/users', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+
+      const userStats = await getUserAnalytics(startDate, endDate);
+      res.json(userStats);
+    } catch (error) {
+      console.error('Error fetching user analytics:', error);
+      res.status(500).json({ message: 'Failed to fetch user analytics' });
+    }
+  });
+
+  // Get active logged-in users (last 5 minutes)
+  app.get('/api/analytics/active-users', requireAdminAuth, async (req: any, res) => {
+    try {
+      const activeUsers = await getActiveLoggedInUsers();
+      res.json(activeUsers);
+    } catch (error) {
+      console.error('Error fetching active users:', error);
+      res.status(500).json({ message: 'Failed to fetch active users' });
+    }
+  });
+
+  // Get list of all visitors
+  app.get('/api/analytics/visitors', requireAdminAuth, async (req: any, res) => {
+    try {
+      const startDate = req.query.startDate ? new Date(req.query.startDate) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const endDate = req.query.endDate ? new Date(req.query.endDate) : new Date();
+      const limit = req.query.limit ? (parseInt(req.query.limit as string) || 100) : 100;
+
+      const visitors = await getVisitorsList(startDate, endDate, limit);
+      res.json(visitors);
+    } catch (error) {
+      console.error('Error fetching visitors:', error);
+      res.status(500).json({ message: 'Failed to fetch visitors' });
+    }
+  });
+
+  // Get detailed information for a specific visitor
+  app.get('/api/analytics/visitors/:sessionId', requireAdminAuth, async (req: any, res) => {
+    try {
+      const { sessionId } = req.params;
+      const visitorDetail = await getVisitorDetail(sessionId);
+
+      if (!visitorDetail) {
+        return res.status(404).json({ message: 'Visitor not found' });
+      }
+
+      res.json(visitorDetail);
+    } catch (error) {
+      console.error('Error fetching visitor detail:', error);
+      res.status(500).json({ message: 'Failed to fetch visitor detail' });
+    }
+  });
+
+  // Get analytics database statistics
+  app.get('/api/analytics/db-stats', requireAdminAuth, async (req: any, res) => {
+    try {
+      const stats = await getAnalyticsDbStats();
+      res.json(stats);
+    } catch (error) {
+      console.error('Error fetching DB stats:', error);
+      res.status(500).json({ message: 'Failed to fetch database statistics' });
+    }
+  });
+
+  // Manually trigger analytics cleanup
+  app.post('/api/analytics/cleanup', requireAdminAuth, async (req: any, res) => {
+    try {
+      const result = await cleanupOldAnalytics();
+      res.json(result);
+    } catch (error) {
+      console.error('Error running cleanup:', error);
+      res.status(500).json({ message: 'Failed to run cleanup' });
+    }
+  });
 
   // Auth routes
   app.get('/api/auth/user', async (req: any, res) => {
@@ -230,6 +886,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             lastName: user.lastName,
             profileImageUrl: user.profileImageUrl,
             role: user.role,
+            isEmailVerified: user.isEmailVerified,
             createdAt: user.createdAt,
             updatedAt: user.updatedAt
           };
@@ -237,8 +894,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      // Check for Replit authentication
-      if (req.isAuthenticated && req.isAuthenticated()) {
+      // Check for OAuth authentication (Google/Facebook)
+      if (req.isAuthenticated && req.isAuthenticated() && req.user) {
+        // OAuth users have the user object directly
+        if (!req.user.claims) {
+          const safeUser = {
+            id: req.user.id,
+            email: req.user.email,
+            phone: req.user.phone,
+            firstName: req.user.firstName,
+            lastName: req.user.lastName,
+            profileImageUrl: req.user.profileImageUrl,
+            role: req.user.role,
+            isEmailVerified: req.user.isEmailVerified,
+            createdAt: req.user.createdAt,
+            updatedAt: req.user.updatedAt
+          };
+          return res.json(safeUser);
+        }
+        
+        // Replit users have claims
         const replitUserId = req.user.claims.sub;
         const user = await storage.getUser(replitUserId);
         if (user) {
@@ -267,7 +942,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.put('/api/auth/user', isAuthenticated, async (req: any, res) => {
     try {
-      const userId = req.user.claims.sub;
+      const userId = getUserId(req);
+      if (!userId) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+      
       const { firstName, lastName, email } = req.body;
 
       // Get current user data to preserve existing fields
@@ -289,7 +968,296 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Update profile for session-based (email/phone) customers
+  app.put('/api/auth/profile', async (req: any, res) => {
+    try {
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
 
+      if (!userId || !isCustomerAuth) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      const { firstName, lastName, email, phone } = req.body;
+
+      // Validate inputs
+      if (!firstName || !lastName) {
+        return res.status(400).json({ message: "First name and last name are required" });
+      }
+
+      // Validate email format if provided
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ message: "Invalid email format" });
+      }
+
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      // If email is changing, check it's not taken
+      if (email && email !== currentUser.email) {
+        const existing = await storage.getUserByEmail(email);
+        if (existing && existing.id !== userId) {
+          return res.status(409).json({ message: "Email already in use by another account" });
+        }
+      }
+
+      const updatedUser = await storage.upsertUser({
+        id: userId,
+        firstName: firstName.trim(),
+        lastName: lastName.trim(),
+        email: email ? email.trim() : currentUser.email,
+        phone: phone ? phone.trim() : currentUser.phone,
+        profileImageUrl: currentUser.profileImageUrl,
+        role: currentUser.role,
+        passwordHash: currentUser.passwordHash,
+        authProvider: currentUser.authProvider,
+        isEmailVerified: currentUser.isEmailVerified,
+      });
+
+      const safeUser = {
+        id: updatedUser.id,
+        email: updatedUser.email,
+        phone: updatedUser.phone,
+        firstName: updatedUser.firstName,
+        lastName: updatedUser.lastName,
+        profileImageUrl: updatedUser.profileImageUrl,
+        role: updatedUser.role,
+        createdAt: updatedUser.createdAt,
+        updatedAt: updatedUser.updatedAt,
+      };
+
+      res.json({ success: true, user: safeUser });
+    } catch (error) {
+      console.error("Error updating profile:", error);
+      res.status(500).json({ message: "Failed to update profile" });
+    }
+  });
+
+  // Upload profile avatar for session-based customers
+  app.post('/api/auth/avatar', imageUpload.single('avatar'), async (req: any, res) => {
+    try {
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+
+      // Also allow Replit auth or OAuth
+      let resolvedUserId = userId;
+      if (!resolvedUserId && req.isAuthenticated && req.isAuthenticated()) {
+        resolvedUserId = getUserId(req);
+      }
+
+      if (!resolvedUserId || (!isCustomerAuth && !(req.isAuthenticated && req.isAuthenticated()))) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({ message: "No image file provided" });
+      }
+
+      const currentUser = await storage.getUser(resolvedUserId);
+      if (!currentUser) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      // Upload to Cloudinary in avatar folder
+      const publicId = `user-${resolvedUserId}-avatar`;
+      const result = await CloudinaryService.uploadImage(
+        req.file.buffer,
+        'a2z-bookshop/avatars',
+        publicId
+      );
+
+      // Save new image URL to user record
+      await storage.upsertUser({
+        id: resolvedUserId,
+        firstName: currentUser.firstName,
+        lastName: currentUser.lastName,
+        email: currentUser.email,
+        phone: currentUser.phone,
+        profileImageUrl: result.secure_url,
+        role: currentUser.role,
+        passwordHash: currentUser.passwordHash,
+        authProvider: currentUser.authProvider,
+        isEmailVerified: currentUser.isEmailVerified,
+      });
+
+      res.json({ success: true, profileImageUrl: result.secure_url });
+    } catch (error) {
+      console.error("Error uploading avatar:", error);
+      res.status(500).json({ message: "Failed to upload avatar" });
+    }
+  });
+
+  // Change password for session-based (email) customers
+  app.post('/api/auth/change-password', async (req: any, res) => {
+    try {
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+
+      if (!userId || !isCustomerAuth) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      const { currentPassword, newPassword, confirmPassword } = req.body;
+
+      if (!currentPassword || !newPassword || !confirmPassword) {
+        return res.status(400).json({ message: "All password fields are required" });
+      }
+
+      if (newPassword.length < 6) {
+        return res.status(400).json({ message: "New password must be at least 6 characters" });
+      }
+
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ message: "New passwords do not match" });
+      }
+
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser || !currentUser.passwordHash) {
+        return res.status(400).json({ message: "Password change is not available for this account type" });
+      }
+
+      // Verify current password
+      const currentPasswordValid = currentUser.passwordHash.startsWith('$2')
+        ? await bcrypt.compare(currentPassword, currentUser.passwordHash)
+        : crypto.createHash('sha256').update(currentPassword).digest('hex') === currentUser.passwordHash;
+      if (!currentPasswordValid) {
+        return res.status(400).json({ message: "Current password is incorrect" });
+      }
+
+      // Hash new password with bcrypt
+      const newHash = await bcrypt.hash(newPassword, 12);
+
+      await storage.upsertUser({
+        id: userId,
+        firstName: currentUser.firstName,
+        lastName: currentUser.lastName,
+        email: currentUser.email,
+        phone: currentUser.phone,
+        profileImageUrl: currentUser.profileImageUrl,
+        role: currentUser.role,
+        passwordHash: newHash,
+        authProvider: currentUser.authProvider,
+        isEmailVerified: currentUser.isEmailVerified,
+      });
+
+      res.json({ success: true, message: "Password changed successfully" });
+    } catch (error) {
+      console.error("Error changing password:", error);
+      res.status(500).json({ message: "Failed to change password" });
+    }
+  });
+
+  // Send OTP to logged-in user's email for inline password reset
+  app.post('/api/auth/send-password-otp', async (req: any, res) => {
+    try {
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      if (!userId || !isCustomerAuth) return res.status(401).json({ message: "Unauthorized" });
+
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser?.email) return res.status(400).json({ message: "No email address on your account" });
+      if (!currentUser.passwordHash) return res.status(400).json({ message: "Password reset is not available for this account type" });
+
+      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      const expiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+
+      await storage.upsertUser({
+        id: currentUser.id,
+        firstName: currentUser.firstName,
+        lastName: currentUser.lastName,
+        email: currentUser.email,
+        phone: currentUser.phone,
+        profileImageUrl: currentUser.profileImageUrl,
+        role: currentUser.role,
+        passwordHash: currentUser.passwordHash,
+        authProvider: currentUser.authProvider,
+        isEmailVerified: currentUser.isEmailVerified,
+        resetToken: otp,
+        resetTokenExpiry: expiry,
+      });
+
+      await sendEmail({
+        to: currentUser.email,
+        from: '"A2Z BOOKSHOP — No Reply" <support@a2zbookshop.com>',
+        subject: '[A2Z BOOKSHOP] Your Password Reset Code',
+        html: `
+          <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:32px 24px;background:#fff;border-radius:12px;border:1px solid #e5e7eb;">
+            <h2 style="color:#1e1b4b;margin:0 0 8px 0;">Password Reset Code</h2>
+            <p style="color:#6b7280;margin:0 0 24px 0;">Use the code below to reset your A2Z Bookshop password. It expires in <strong>10 minutes</strong>.</p>
+            <div style="background:#f5f3ff;border:2px dashed #7c3aed;border-radius:12px;padding:24px;text-align:center;margin:0 0 24px 0;">
+              <span style="font-size:40px;font-weight:700;letter-spacing:12px;color:#7c3aed;">${otp}</span>
+            </div>
+            <p style="color:#9ca3af;font-size:13px;margin:0;">If you didn't request this, you can safely ignore this email. Your password won't be changed.</p>
+          </div>
+        `,
+        text: `Your A2Z Bookshop password reset code is: ${otp}\n\nThis code expires in 10 minutes.\n\nIf you didn't request this, ignore this email.`,
+      });
+
+      const maskedEmail = currentUser.email.replace(/^(.{2}).*(@.*)$/, '$1***$2');
+      res.json({ success: true, maskedEmail });
+    } catch (error) {
+      console.error("Error sending password OTP:", error);
+      res.status(500).json({ message: "Failed to send verification code" });
+    }
+  });
+
+  // Verify OTP and reset password (for logged-in users)
+  app.post('/api/auth/verify-otp-reset', async (req: any, res) => {
+    try {
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      if (!userId || !isCustomerAuth) return res.status(401).json({ message: "Unauthorized" });
+
+      const { otp, newPassword, confirmPassword } = req.body;
+      if (!otp || !newPassword || !confirmPassword) {
+        return res.status(400).json({ message: "All fields are required" });
+      }
+      if (newPassword.length < 6) {
+        return res.status(400).json({ message: "New password must be at least 6 characters" });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ message: "Passwords do not match" });
+      }
+
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser?.passwordHash) {
+        return res.status(400).json({ message: "Password reset is not available for this account type" });
+      }
+      if (!currentUser.resetToken || !currentUser.resetTokenExpiry) {
+        return res.status(400).json({ message: "No verification code found. Please request a new code." });
+      }
+      if (new Date() > new Date(currentUser.resetTokenExpiry)) {
+        return res.status(400).json({ message: "Verification code has expired. Please request a new one." });
+      }
+      if (currentUser.resetToken !== otp.trim()) {
+        return res.status(400).json({ message: "Invalid verification code" });
+      }
+
+      const newHash = await bcrypt.hash(newPassword, 12);
+
+      await storage.upsertUser({
+        id: currentUser.id,
+        firstName: currentUser.firstName,
+        lastName: currentUser.lastName,
+        email: currentUser.email,
+        phone: currentUser.phone,
+        profileImageUrl: currentUser.profileImageUrl,
+        role: currentUser.role,
+        passwordHash: newHash,
+        authProvider: currentUser.authProvider,
+        isEmailVerified: currentUser.isEmailVerified,
+        resetToken: null,
+        resetTokenExpiry: null,
+      });
+
+      res.json({ success: true, message: "Password reset successfully" });
+    } catch (error) {
+      console.error("Error verifying OTP reset:", error);
+      res.status(500).json({ message: "Failed to reset password" });
+    }
+  });
 
   // Get individual order (accessible to admins, authenticated users, and guests with email)
   app.get('/api/orders/:id', async (req, res) => {
@@ -300,39 +1268,41 @@ export async function registerRoutes(app: Express): Promise<Server> {
       let order;
       let isAuthorized = false;
 
-      // Check for admin session authentication FIRST
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      // Get user from either email-based or Replit authentication
+      const userId = (req.session as any)?.userId;
+      const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+      const isReplitAuth = req.isAuthenticated && req.isAuthenticated();
+      
+      let user = null;
+      
+      if (userId && isCustomerAuth) {
+        user = await storage.getUser(userId);
+      } else if (isReplitAuth && (req.user as any)?.claims?.sub) {
+        user = await storage.getUser((req.user as any).claims.sub);
+      }
 
-      if (adminId && isAdmin) {
+      // Check if admin
+      if (user && user.role === "admin") {
         // Admin can access any order
-        const admin = await storage.getAdminById(adminId);
-        if (admin && admin.isActive) {
-          order = await storage.getOrderById(parseInt(id));
-          if (order) {
-            isAuthorized = true;
-          }
+        order = await storage.getOrderById(parseInt(id));
+        if (order) {
+          isAuthorized = true;
         }
       }
 
       // If not authorized as admin, check for session-based customer authentication
-      if (!isAuthorized) {
-        const sessionUserId = (req.session as any).userId;
-        const isCustomerAuth = (req.session as any).isCustomerAuth;
-
-        if (sessionUserId && isCustomerAuth) {
-          order = await storage.getOrderById(parseInt(id));
-          if (order && order.userId === sessionUserId) {
-            isAuthorized = true;
-          }
+      if (!isAuthorized && userId && isCustomerAuth) {
+        order = await storage.getOrderById(parseInt(id));
+        if (order && order.userId === userId) {
+          isAuthorized = true;
         }
       }
 
       // If still not authorized, check for Replit authentication
-      if (!isAuthorized && req.isAuthenticated && req.isAuthenticated()) {
-        const userId = (req.user as any).claims.sub;
+      if (!isAuthorized && isReplitAuth && (req.user as any)?.claims?.sub) {
+        const replitUserId = (req.user as any).claims.sub;
         order = await storage.getOrderById(parseInt(id));
-        if (order && order.userId === userId) {
+        if (order && order.userId === replitUserId) {
           isAuthorized = true;
         }
       }
@@ -389,6 +1359,226 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // ── Admin custom bill generator ──────────────────────────────────────────
+  app.post('/api/admin/generate-bill', requireAdminAuth, async (req: any, res) => {
+    try {
+      const {
+        customer,
+        items,
+        shipping = 0,
+        taxRate = 0,
+        taxAmount = 0,
+        discount = 0,
+        subtotal = 0,
+        total = 0,
+        paymentMethod = 'Cash',
+        note = '',
+        billDate: billDateInput,
+      } = req.body;
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ message: 'At least one item is required' });
+      }
+
+      const parsedDate = billDateInput ? new Date(billDateInput) : new Date();
+      const billDate = (isNaN(parsedDate.getTime()) ? new Date() : parsedDate)
+        .toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+      const billNumber = `ADM-${Date.now().toString().slice(-8)}`;
+
+      const shippingLines = customer
+        ? [
+          customer.address,
+          [customer.city, customer.state].filter(Boolean).join(', '),
+          [customer.zip, customer.country].filter(Boolean).join(' '),
+        ].filter(Boolean)
+        : [];
+
+      const stampPath = path.join(process.cwd(), 'client/src/asset/stamp.png');
+      const stampDataUrl = fs.existsSync(stampPath) ? `data:image/png;base64,${fs.readFileSync(stampPath).toString('base64')}` : null;
+
+      const billHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bill ${billNumber} — A2Z Bookshop</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', Arial, sans-serif;
+      font-size: 13px;
+      color: #1a1a2e;
+      background: #f4f6f9;
+      padding: 32px 24px;
+    }
+    .page {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 4px 24px rgba(0,0,0,0.10);
+    }
+    .banner {
+      background: linear-gradient(135deg, #0d2137 0%, #1b4f72 100%);
+      padding: 32px 40px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      color: #fff;
+    }
+    .brand-name { font-size: 26px; font-weight: 800; letter-spacing: 1px; }
+    .brand-name .two { color: #e74c3c; }
+    .brand-name .az { color: #ffffff; }
+    .brand-tagline { font-size: 11px; color: #a9cce3; margin-top: 4px; letter-spacing: 0.5px; }
+    .brand-contact { font-size: 11px; color: #a9cce3; margin-top: 10px; line-height: 1.8; }
+    .invoice-meta { text-align: right; }
+    .invoice-label { font-size: 11px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: #5dade2; margin-bottom: 6px; }
+    .invoice-number { font-size: 22px; font-weight: 800; }
+    .invoice-date { font-size: 12px; color: #a9cce3; margin-top: 6px; }
+    .status-pill { display: inline-block; margin-top: 10px; padding: 4px 14px; border-radius: 20px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; background: #27ae60; color: #fff; }
+    .body { padding: 36px 40px; }
+    .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 32px; }
+    .info-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px 20px; }
+    .info-box-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; color: #7f8c8d; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; margin-bottom: 12px; }
+    .info-row { display: flex; gap: 8px; margin-bottom: 6px; font-size: 12.5px; }
+    .info-key { color: #7f8c8d; min-width: 56px; flex-shrink: 0; }
+    .info-val { color: #1a1a2e; font-weight: 500; word-break: break-word; }
+    .section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; color: #7f8c8d; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 28px; }
+    thead tr { background: #0d2137; color: #fff; }
+    thead th { padding: 11px 14px; text-align: left; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase; }
+    thead th:last-child { text-align: right; }
+    tbody tr { border-bottom: 1px solid #eef2f7; }
+    tbody tr:last-child { border-bottom: none; }
+    tbody tr:nth-child(even) { background: #f8fafc; }
+    tbody td { padding: 12px 14px; font-size: 13px; color: #2c3e50; vertical-align: middle; }
+    tbody td:last-child { text-align: right; font-weight: 600; }
+    .book-title { font-weight: 600; color: #1a1a2e; }
+    .book-author { font-size: 11px; color: #7f8c8d; margin-top: 2px; }
+    .totals-wrap { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 32px; }
+    .totals-box { width: 280px; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; }
+    .totals-row { display: flex; justify-content: space-between; padding: 10px 18px; font-size: 13px; color: #4a5568; border-bottom: 1px solid #eef2f7; }
+    .totals-row:last-child { border-bottom: none; }
+    .totals-row.grand { background: #0d2137; color: #fff; font-size: 15px; font-weight: 700; padding: 14px 18px; }
+    .note-box { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 14px 18px; margin-bottom: 28px; font-size: 12.5px; color: #78350f; }
+    .auth-block { text-align: center; }
+    .auth-stamp { width: 120px; opacity: 0.9; }
+    .auth-line { width: 160px; border: none; border-top: 1px solid #1a1a2e; margin: 8px auto 0; }
+    .auth-text { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; color: #1a1a2e; margin-top: 6px; }
+    .footer { background: #f8fafc; border-top: 1px solid #e2e8f0; padding: 22px 40px; text-align: center; }
+    .footer-thank { font-size: 14px; font-weight: 600; color: #1a1a2e; margin-bottom: 6px; }
+    .footer-sub { font-size: 11px; color: #95a5a6; line-height: 1.8; }
+    .print-bar { text-align: center; padding: 16px; background: #fff; }
+    .print-btn { background: #0d2137; color: #fff; border: none; padding: 11px 28px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; letter-spacing: 0.3px; }
+    .print-btn:hover { background: #1b4f72; }
+    @media print {
+      body { background: #fff; padding: 0; }
+      .page { box-shadow: none; border-radius: 0; }
+      .print-bar { display: none; }
+      * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; }
+    }
+  </style>
+</head>
+<body>
+<div class="print-bar">
+  <button class="print-btn" onclick="window.print()">Save as PDF / Print</button>
+</div>
+<div class="page">
+  <!-- Banner -->
+  <div class="banner">
+    <div>
+      <div class="brand-name"><span class="az">A</span><span class="two">2</span><span class="az">Z</span> <span class="az">BOOKSHOP</span></div>
+      <div class="brand-tagline">Your Global Book Destination</div>
+      <div class="brand-contact">a2zbookshop.com<br>support@a2zbookshop.com</div>
+    </div>
+    <div class="invoice-meta">
+      <div class="invoice-label">Invoice</div>
+      <div class="invoice-number">${billNumber}</div>
+      <div class="invoice-date">Issued: ${billDate}</div>
+      <div class="status-pill">${paymentMethod.toUpperCase()}</div>
+    </div>
+  </div>
+  <!-- Body -->
+  <div class="body">
+    <!-- Bill To / Ship To -->
+    <div class="info-grid">
+      <div class="info-box">
+        <div class="info-box-title">Bill To</div>
+        ${customer?.name ? `<div class="info-row"><span class="info-key">Name</span><span class="info-val">${customer.name}</span></div>` : ''}
+        ${customer?.email ? `<div class="info-row"><span class="info-key">Email</span><span class="info-val">${customer.email}</span></div>` : ''}
+        ${customer?.phone ? `<div class="info-row"><span class="info-key">Phone</span><span class="info-val">${customer.phone}</span></div>` : ''}
+        <div class="info-row"><span class="info-key">Payment</span><span class="info-val">${paymentMethod}</span></div>
+      </div>
+      <div class="info-box">
+        <div class="info-box-title">Ship To</div>
+        ${shippingLines.length > 0
+          ? shippingLines.map(line => `<div class="info-row"><span class="info-val">${line}</span></div>`).join('')
+          : '<div class="info-row"><span class="info-val" style="color:#95a5a6">—</span></div>'}
+      </div>
+    </div>
+    <!-- Items -->
+    <div class="section-title">Items</div>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:50%">Book</th>
+          <th>Author</th>
+          <th style="text-align:center">Qty</th>
+          <th style="text-align:right">Unit Price</th>
+          <th>Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${items.map((item: any) => `
+        <tr>
+          <td><div class="book-title">${item.title || '—'}</div></td>
+          <td><span class="book-author">${item.author || '—'}</span></td>
+          <td style="text-align:center">${item.quantity}</td>
+          <td style="text-align:right">$${parseFloat(item.unitPrice).toFixed(2)}</td>
+          <td>$${(parseFloat(item.unitPrice) * item.quantity).toFixed(2)}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+    <!-- Totals -->
+    <div class="totals-wrap">
+      ${stampDataUrl ? `<div class="auth-block">
+        <img class="auth-stamp" src="${stampDataUrl}" alt="Authorized" />
+        <hr class="auth-line" />
+        <div class="auth-text">Authorized Signatory</div>
+      </div>` : '<div></div>'}
+      <div class="totals-box">
+        <div class="totals-row"><span>Subtotal</span><span>$${parseFloat(subtotal).toFixed(2)}</span></div>
+        <div class="totals-row"><span>Shipping</span><span>${parseFloat(shipping) === 0 ? 'FREE' : '$' + parseFloat(shipping).toFixed(2)}</span></div>
+        ${parseFloat(taxAmount) > 0 ? `<div class="totals-row"><span>Tax (${taxRate}%)</span><span>$${parseFloat(taxAmount).toFixed(2)}</span></div>` : ''}
+        ${parseFloat(discount) > 0 ? `<div class="totals-row" style="color:#16a34a"><span>Discount</span><span>−$${parseFloat(discount).toFixed(2)}</span></div>` : ''}
+        <div class="totals-row grand"><span>Total</span><span>$${parseFloat(total).toFixed(2)}</span></div>
+      </div>
+    </div>
+    ${note ? `<div class="note-box"><strong>Note:</strong> ${note}</div>` : ''}
+  </div>
+  <!-- Footer -->
+  <div class="footer">
+    <div class="footer-thank">Thank you for your business!</div>
+    <div class="footer-sub">
+      A2Z Bookshop &nbsp;|&nbsp; a2zbookshop.com &nbsp;|&nbsp; support@a2zbookshop.com<br>
+      Generated on ${billDate}.
+    </div>
+  </div>
+</div>
+<script>window.addEventListener('load', function(){ setTimeout(function(){ window.print(); }, 600); });</script>
+</body>
+</html>`;
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="bill-${billNumber}.html"`);
+      res.send(billHtml);
+    } catch (error) {
+      console.error('Error generating admin bill:', error);
+      res.status(500).json({ message: 'Failed to generate bill' });
+    }
+  });
+
   // Invoice generation endpoint
   app.get('/api/orders/:id/invoice', async (req, res) => {
     try {
@@ -400,42 +1590,44 @@ export async function registerRoutes(app: Express): Promise<Server> {
       let order;
       let isAuthorized = false;
 
-      // Check for admin session authentication FIRST
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      // Get user from either email-based or Replit authentication
+      const userId = (req.session as any)?.userId;
+      const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+      const isReplitAuth = req.isAuthenticated && req.isAuthenticated();
+      const sessionCustomerEmail = (req.session as any).customerEmail;
+      
+      let user = null;
+      
+      if (userId && isCustomerAuth) {
+        user = await storage.getUser(userId);
+      } else if (isReplitAuth && (req.user as any)?.claims?.sub) {
+        user = await storage.getUser((req.user as any).claims.sub);
+      }
 
-      if (adminId && isAdmin) {
+      // Check if admin
+      if (user && user.role === "admin") {
         // Admin can access any order invoice
-        const admin = await storage.getAdminById(adminId);
-        if (admin && admin.isActive) {
-          order = await storage.getOrderById(parseInt(id));
-          if (order) {
-            isAuthorized = true;
-          }
+        order = await storage.getOrderById(parseInt(id));
+        if (order) {
+          isAuthorized = true;
         }
       }
 
       // Check for session-based customer authentication
-      if (!isAuthorized) {
-        const sessionUserId = (req.session as any).userId;
-        const isCustomerAuth = (req.session as any).isCustomerAuth;
-        const sessionCustomerEmail = (req.session as any).customerEmail;
-
-        if (sessionUserId && isCustomerAuth) {
-          order = await storage.getOrderById(parseInt(id));
-          if (order && (order.userId === sessionUserId ||
-            (sessionCustomerEmail && order.customerEmail?.toLowerCase() === sessionCustomerEmail.toLowerCase()))) {
-            isAuthorized = true;
-          }
+      if (!isAuthorized && userId && isCustomerAuth) {
+        order = await storage.getOrderById(parseInt(id));
+        if (order && (order.userId === userId ||
+          (sessionCustomerEmail && order.customerEmail?.toLowerCase() === sessionCustomerEmail.toLowerCase()))) {
+          isAuthorized = true;
         }
       }
 
       // Check for Replit authentication
-      if (!isAuthorized && req.isAuthenticated && req.isAuthenticated()) {
-        const userId = (req.user as any).claims.sub;
+      if (!isAuthorized && isReplitAuth && (req.user as any)?.claims?.sub) {
+        const replitUserId = (req.user as any).claims.sub;
         const userEmail = (req.user as any).email;
         order = await storage.getOrderById(parseInt(id));
-        if (order && (order.userId === userId ||
+        if (order && (order.userId === replitUserId ||
           (userEmail && order.customerEmail?.toLowerCase() === userEmail.toLowerCase()))) {
           isAuthorized = true;
         }
@@ -461,88 +1653,373 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Order not found" });
       }
 
-      // Generate HTML invoice that can be printed as PDF
+      // Generate professional HTML invoice optimised for print-to-PDF
+      const invoiceDate = new Date(order.createdAt).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+      const addr = order.shippingAddress as any;
+      const shippingLines = addr
+        ? [
+          addr.street || addr.address,
+          [addr.city, addr.state || addr.region].filter(Boolean).join(', '),
+          [addr.postalCode || addr.zip, addr.country].filter(Boolean).join(' ')
+        ].filter(Boolean)
+        : [];
+
+      const stampPath = path.join(process.cwd(), 'client/src/asset/stamp.png');
+      const stampDataUrl = fs.existsSync(stampPath) ? `data:image/png;base64,${fs.readFileSync(stampPath).toString('base64')}` : null;
+
       const invoiceHtml = `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Invoice #${order.id}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Invoice ${order.orderNumber || `#${order.id}`} — A2Z Bookshop</title>
   <style>
-    body { font-family: Arial, sans-serif; margin: 20px; line-height: 1.6; }
-    .header { text-align: center; margin-bottom: 30px; border-bottom: 2px solid #333; padding-bottom: 20px; }
-    .order-info { margin-bottom: 20px; }
-    .items { border-collapse: collapse; width: 100%; margin: 20px 0; }
-    .items th, .items td { border: 1px solid #ddd; padding: 12px; text-align: left; }
-    .items th { background-color: #f2f2f2; font-weight: bold; }
-    .total-section { margin-top: 20px; text-align: right; }
-    .total-line { margin: 5px 0; }
-    .final-total { font-size: 18px; font-weight: bold; border-top: 2px solid #333; padding-top: 10px; }
-    .customer-info { background: #f9f9f9; padding: 15px; border-radius: 5px; margin-bottom: 20px; }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Segoe UI', Arial, sans-serif;
+      font-size: 13px;
+      color: #1a1a2e;
+      background: #f4f6f9;
+      padding: 32px 24px;
+    }
+
+    .page {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 4px 24px rgba(0,0,0,0.10);
+    }
+
+    /* ── TOP BANNER ── */
+    .banner {
+      background: linear-gradient(135deg, #0d2137 0%, #1b4f72 100%);
+      padding: 32px 40px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      color: #fff;
+    }
+    .brand-name {
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 1px;
+    }
+    .brand-name .two { color: #e74c3c; }
+    .brand-name .az { color: #ffffff; }
+    .brand-tagline { font-size: 11px; color: #a9cce3; margin-top: 4px; letter-spacing: 0.5px; }
+    .brand-contact { font-size: 11px; color: #a9cce3; margin-top: 10px; line-height: 1.8; }
+
+    .invoice-meta { text-align: right; }
+    .invoice-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: #5dade2;
+      margin-bottom: 6px;
+    }
+    .invoice-number { font-size: 22px; font-weight: 800; }
+    .invoice-date { font-size: 12px; color: #a9cce3; margin-top: 6px; }
+    .status-pill {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 4px 14px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      background: #27ae60;
+      color: #fff;
+    }
+
+    /* ── BODY ── */
+    .body { padding: 36px 40px; }
+
+    /* ── INFO GRID ── */
+    .info-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      margin-bottom: 32px;
+    }
+    .info-box {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 18px 20px;
+    }
+    .info-box-title {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 1.5px;
+      color: #7f8c8d;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 8px;
+      margin-bottom: 12px;
+    }
+    .info-row { display: flex; gap: 8px; margin-bottom: 6px; font-size: 12.5px; }
+    .info-key { color: #7f8c8d; min-width: 56px; flex-shrink: 0; }
+    .info-val { color: #1a1a2e; font-weight: 500; word-break: break-word; }
+
+    /* ── ITEMS TABLE ── */
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 1.5px;
+      color: #7f8c8d;
+      margin-bottom: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 28px;
+    }
+    thead tr {
+      background: #0d2137;
+      color: #fff;
+    }
+    thead th {
+      padding: 11px 14px;
+      text-align: left;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+    }
+    thead th:last-child { text-align: right; }
+    tbody tr { border-bottom: 1px solid #eef2f7; }
+    tbody tr:last-child { border-bottom: none; }
+    tbody tr:nth-child(even) { background: #f8fafc; }
+    tbody td {
+      padding: 12px 14px;
+      font-size: 13px;
+      color: #2c3e50;
+      vertical-align: middle;
+    }
+    tbody td:last-child { text-align: right; font-weight: 600; }
+    .book-title { font-weight: 600; color: #1a1a2e; }
+    .book-author { font-size: 11px; color: #7f8c8d; margin-top: 2px; }
+    .qty-unit { font-size: 11px; color: #7f8c8d; }
+
+    /* ── TOTALS ── */
+    .totals-wrap {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      margin-bottom: 32px;
+    }
+    .totals-box {
+      width: 280px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .totals-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 10px 18px;
+      font-size: 13px;
+      color: #4a5568;
+      border-bottom: 1px solid #eef2f7;
+    }
+    .totals-row:last-child { border-bottom: none; }
+    .totals-row.grand {
+      background: #0d2137;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 700;
+      padding: 14px 18px;
+    }
+
+    /* ── TRACKING ── */
+    .tracking-box {
+      background: #eaf4fb;
+      border: 1px solid #aed6f1;
+      border-radius: 8px;
+      padding: 16px 20px;
+      margin-bottom: 32px;
+    }
+    .tracking-box .info-box-title { border-color: #aed6f1; color: #1f618d; }
+
+    /* ── FOOTER ── */
+    .footer {
+      background: #f8fafc;
+      border-top: 1px solid #e2e8f0;
+      padding: 22px 40px;
+      text-align: center;
+    }
+    .footer-thank { font-size: 14px; font-weight: 600; color: #1a1a2e; margin-bottom: 6px; }
+    .footer-sub { font-size: 11px; color: #95a5a6; line-height: 1.8; }
+    .auth-block { text-align: center; }
+    .auth-stamp { width: 120px; opacity: 0.9; }
+    .auth-line { width: 160px; border: none; border-top: 1px solid #1a1a2e; margin: 8px auto 0; }
+    .auth-text { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; color: #1a1a2e; margin-top: 6px; }
+
+    /* ── PRINT BUTTON (hidden on print) ── */
+    .print-bar {
+      text-align: center;
+      padding: 16px;
+      background: #fff;
+    }
+    .print-btn {
+      background: #0d2137;
+      color: #fff;
+      border: none;
+      padding: 11px 28px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      letter-spacing: 0.3px;
+    }
+    .print-btn:hover { background: #1b4f72; }
+
     @media print {
-      body { margin: 0; }
-      .header { page-break-after: avoid; }
+      body { background: #fff; padding: 0; }
+      .page { box-shadow: none; border-radius: 0; }
+      .print-bar { display: none; }
+      /* Force background colours & images to print */
+      * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+        color-adjust: exact !important;
+      }
     }
   </style>
 </head>
 <body>
-  <div class="header">
-    <h1>A<span style="color: red;">2</span>Z BOOKSHOP</h1>
-    <h2>Invoice #${order.id}</h2>
-    <p>Date: ${new Date(order.createdAt).toLocaleDateString()}</p>
+
+<div class="print-bar">
+  <button class="print-btn" onclick="window.print()">Save as PDF / Print</button>
+</div>
+
+<div class="page">
+
+  <!-- Banner -->
+  <div class="banner">
+    <div>
+      <div class="brand-name"><span class="az">A</span><span class="two">2</span><span class="az">Z</span> <span class="az">BOOKSHOP</span></div>
+      <div class="brand-tagline">Your Global Book Destination</div>
+      <div class="brand-contact">
+        a2zbookshop.com<br>
+        support@a2zbookshop.com
+      </div>
+    </div>
+    <div class="invoice-meta">
+      <div class="invoice-label">Invoice</div>
+      <div class="invoice-number">${order.orderNumber || `#${order.id}`}</div>
+      <div class="invoice-date">Issued: ${invoiceDate}</div>
+      <div class="status-pill">${order.status.toUpperCase()}</div>
+    </div>
   </div>
-  
-  <div class="customer-info">
-    <h3>Customer Information</h3>
-    <p><strong>Name:</strong> ${order.customerName}</p>
-    <p><strong>Email:</strong> ${order.customerEmail}</p>
-    ${order.customerPhone ? `<p><strong>Phone:</strong> ${order.customerPhone}</p>` : ''}
-    <p><strong>Order Status:</strong> ${order.status}</p>
-    ${order.trackingNumber ? `<p><strong>Tracking Number:</strong> ${order.trackingNumber}</p>` : ''}
-    ${order.paymentMethod ? `<p><strong>Payment Method:</strong> ${order.paymentMethod}</p>` : ''}
-    ${order.paymentId ? `<p><strong>Payment ID:</strong> ${order.paymentId}</p>` : ''}
-  </div>
-  
-  <table class="items">
-    <thead>
-      <tr>
-        <th>Book Title</th>
-        <th>Author</th>
-        <th>Quantity</th>
-        <th>Unit Price</th>
-        <th>Total</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${order.items?.map(item => `
+
+  <!-- Body -->
+  <div class="body">
+
+    <!-- Bill To / Ship To -->
+    <div class="info-grid">
+      <div class="info-box">
+        <div class="info-box-title">Bill To</div>
+        ${order.orderNumber ? `<div class="info-row"><span class="info-key">Order No.</span><span class="info-val" style="font-weight:700">${order.orderNumber}</span></div>` : ''}
+        <div class="info-row"><span class="info-key">Name</span><span class="info-val">${order.customerName || '—'}</span></div>
+        <div class="info-row"><span class="info-key">Email</span><span class="info-val">${order.customerEmail || '—'}</span></div>
+        ${order.customerPhone ? `<div class="info-row"><span class="info-key">Phone</span><span class="info-val">${order.customerPhone}</span></div>` : ''}
+        ${order.paymentMethod ? `<div class="info-row"><span class="info-key">Payment</span><span class="info-val">${order.paymentMethod}</span></div>` : ''}
+        ${order.paymentId ? `<div class="info-row"><span class="info-key">Ref</span><span class="info-val" style="font-size:11px;font-family:monospace">${order.paymentId}</span></div>` : ''}
+      </div>
+      <div class="info-box">
+        <div class="info-box-title">Ship To</div>
+        ${shippingLines.length > 0
+          ? shippingLines.map(line => `<div class="info-row"><span class="info-val">${line}</span></div>`).join('')
+          : '<div class="info-row"><span class="info-val" style="color:#95a5a6">No shipping address on record</span></div>'
+        }
+      </div>
+    </div>
+
+    <!-- Items -->
+    <div class="section-title">Items Ordered</div>
+    <table>
+      <thead>
         <tr>
-          <td>${item.book?.title || 'Unknown Book'}</td>
-          <td>${item.book?.author || 'Unknown Author'}</td>
-          <td>${item.quantity}</td>
-          <td>$${parseFloat(item.price).toFixed(2)}</td>
+          <th style="width:50%">Book</th>
+          <th>Author</th>
+          <th style="text-align:center">Qty</th>
+          <th style="text-align:right">Unit Price</th>
+          <th>Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${order.items?.map(item => `
+        <tr>
+          <td>
+            <div class="book-title">${item.book?.title || 'Unknown Book'}</div>
+          </td>
+          <td><span class="book-author">${item.book?.author || '—'}</span></td>
+          <td style="text-align:center">${item.quantity}</td>
+          <td style="text-align:right">$${parseFloat(item.price).toFixed(2)}</td>
           <td>$${(parseFloat(item.price) * item.quantity).toFixed(2)}</td>
         </tr>
-      `).join('') || '<tr><td colspan="5">No items found</td></tr>'}
-    </tbody>
-  </table>
-  
-  <div class="total-section">
-    <div class="total-line">Subtotal: $${parseFloat(order.subtotal || '0').toFixed(2)}</div>
-    <div class="total-line">Shipping: $${parseFloat(order.shipping || '0').toFixed(2)}</div>
-    <div class="total-line">Tax: $${parseFloat(order.tax || '0').toFixed(2)}</div>
-    <div class="final-total">Total: $${parseFloat(order.total).toFixed(2)}</div>
+        `).join('') || '<tr><td colspan="5" style="text-align:center;color:#95a5a6;padding:20px">No items found</td></tr>'}
+      </tbody>
+    </table>
+
+    <!-- Totals -->
+    <div class="totals-wrap">
+      ${stampDataUrl ? `<div class="auth-block">
+        <img class="auth-stamp" src="${stampDataUrl}" alt="Authorized" />
+        <hr class="auth-line" />
+        <div class="auth-text">Authorized Signatory</div>
+      </div>` : '<div></div>'}
+      <div class="totals-box">
+        <div class="totals-row"><span>Subtotal</span><span>$${parseFloat(order.subtotal || '0').toFixed(2)}</span></div>
+        <div class="totals-row"><span>Shipping</span><span>$${parseFloat(order.shipping || '0').toFixed(2)}</span></div>
+        <div class="totals-row"><span>Tax</span><span>$${parseFloat(order.tax || '0').toFixed(2)}</span></div>
+        <div class="totals-row grand"><span>Total</span><span>$${parseFloat(order.total).toFixed(2)}</span></div>
+      </div>
+    </div>
+
+    <!-- Tracking -->
+    ${order.trackingNumber ? `
+    <div class="tracking-box">
+      <div class="info-box-title">Tracking Information</div>
+      <div class="info-row"><span class="info-key">Number</span><span class="info-val" style="font-family:monospace">${order.trackingNumber}</span></div>
+      ${order.shippingCarrier ? `<div class="info-row"><span class="info-key">Carrier</span><span class="info-val">${order.shippingCarrier}</span></div>` : ''}
+      ${order.notes ? `<div class="info-row"><span class="info-key">Notes</span><span class="info-val">${order.notes}</span></div>` : ''}
+    </div>
+    ` : ''}
+
+  </div><!-- /body -->
+
+  <!-- Footer -->
+  <div class="footer">
+    <div class="footer-thank">Thank you for your order!</div>
+    <div class="footer-sub">
+      A2Z Bookshop &nbsp;|&nbsp; a2zbookshop.com &nbsp;|&nbsp; support@a2zbookshop.com<br>
+      This document was generated on ${invoiceDate}. Please keep it for your records.
+    </div>
   </div>
-  
-  <div style="margin-top: 40px; text-align: center; color: #666; font-size: 12px;">
-    <p>Thank you for your business!</p>
-    <p>A2Z BOOKSHOP - Your Global Book Destination</p>
-    <p>Visit us at: https://a2zbookshop.com</p>
-  </div>
+
+</div><!-- /page -->
+
+<script>
+  // Auto-open print dialog so user can Save as PDF
+  window.addEventListener('load', function () {
+    setTimeout(function () { window.print(); }, 600);
+  });
+</script>
+
 </body>
 </html>`;
 
       // Set proper headers for HTML content that can be printed as PDF
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Content-Disposition', `inline; filename="invoice-${order.id}.html"`);
+      res.setHeader('Content-Disposition', `inline; filename="invoice-${order.orderNumber || order.id}.html"`);
 
       res.send(invoiceHtml);
     } catch (error) {
@@ -591,7 +2068,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Password reset routes
   const { requestPasswordReset, resetPassword } = await import('./passwordReset');
-  app.post('/api/forgot-password', requestPasswordReset);
+  app.post('/api/forgot-password', authRateLimit, requestPasswordReset);
   app.post('/api/reset-password', resetPassword);
 
   // Payment routes - conditionally loaded based on environment variables
@@ -724,6 +2201,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             res.json({
               ...captureData,
               orderId: order.id,
+              orderNumber: order.orderNumber,
               success: true
             });
           } catch (dbError) {
@@ -841,7 +2319,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const paymentIntent = await stripe.paymentIntents.create({
         amount: amountInCents,
         currency: normalizedCurrency,
-        payment_method_types: ["card"],
+        automatic_payment_methods: { enabled: true },
         metadata: {
           customerEmail: customerEmail || "",
           customerName: customerName || "",
@@ -880,7 +2358,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Confirm Stripe payment and create order
-  app.post("/api/stripe/confirm-order", async (req, res) => {
+  app.post("/api/stripe/confirm-order", async (req: any, res) => {
     try {
       const { paymentIntentId, orderData } = req.body;
 
@@ -891,6 +2369,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Validate required order fields
       if (!orderData.customerName || !orderData.customerEmail || !orderData.items || !Array.isArray(orderData.items)) {
         return res.status(400).json({ error: "Invalid order data: missing required fields" });
+      }
+
+      // Determine the authoritative customer email (always use account email for logged-in users)
+      const sessionUserId = (req.session as any)?.userId;
+      const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+      const sessionCustomerEmail = (req.session as any)?.customerEmail;
+
+      let primaryCustomerEmail = orderData.customerEmail;
+      let notificationEmail: string | undefined = orderData.notificationEmail;
+
+      if (sessionUserId && isCustomerAuth && sessionCustomerEmail) {
+        const accountEmail = sessionCustomerEmail.toLowerCase();
+        const formEmail = (orderData.customerEmail || '').toLowerCase();
+        if (accountEmail && formEmail && accountEmail !== formEmail) {
+          primaryCustomerEmail = sessionCustomerEmail;
+          if (!notificationEmail) notificationEmail = orderData.customerEmail;
+        }
       }
 
       const stripe = await getUncachableStripeClient();
@@ -920,7 +2415,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Create order in database
       const order = await storage.createOrder({
         customerName: orderData.customerName,
-        customerEmail: orderData.customerEmail,
+        customerEmail: primaryCustomerEmail,
         customerPhone: orderData.customerPhone || "",
         shippingAddress: orderData.shippingAddress,
         billingAddress: orderData.billingAddress,
@@ -931,22 +2426,36 @@ export async function registerRoutes(app: Express): Promise<Server> {
         paymentMethod: "stripe",
         paymentId: paymentIntentId,
         paymentStatus: paymentStatus,
-        userId: orderData.userId || null,
+        userId: sessionUserId || orderData.userId || null,
       }, normalizedItems);
+
+      // Record coupon usage if a DB coupon was applied
+      if (orderData.couponId && orderData.couponDiscountAmount != null) {
+        try {
+          await storage.applyCoupon(
+            Number(orderData.couponId),
+            order.id,
+            sessionUserId || null,
+            primaryCustomerEmail,
+            parseFloat(orderData.couponDiscountAmount)
+          );
+          await storage.incrementCouponUsage(Number(orderData.couponId));
+        } catch (couponError) {
+          console.error("Failed to record coupon usage (non-critical):", couponError);
+        }
+      }
 
       // Send order confirmation email
       try {
-        await sendOrderConfirmationEmail({
-          orderId: order.id,
-          customerEmail: orderData.customerEmail,
-          customerName: orderData.customerName,
-          items: orderData.items,
-          subtotal: orderData.subtotal,
-          shipping: orderData.shipping,
-          tax: orderData.tax,
-          total: orderData.total,
-          shippingAddress: orderData.shippingAddress,
-        });
+        const orderWithItems = await storage.getOrderById(order.id);
+        if (orderWithItems) {
+          await sendOrderConfirmationEmail({
+            order: orderWithItems,
+            customerEmail: primaryCustomerEmail,
+            customerName: orderData.customerName,
+            notificationEmail,
+          });
+        }
       } catch (emailError) {
         console.error("Failed to send order confirmation email:", emailError);
       }
@@ -954,6 +2463,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json({
         success: true,
         orderId: order.id,
+        orderNumber: order.orderNumber,
         message: "Order created successfully",
       });
     } catch (error: any) {
@@ -962,8 +2472,40 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Send payment failed notification email
+  app.post("/api/stripe/payment-failed-email", async (req, res) => {
+    try {
+      const { customerEmail, customerName, amount, currency, paymentMethod, errorMessage } = req.body;
+
+      if (!customerEmail || !amount || !paymentMethod) {
+        return res.status(400).json({ error: "customerEmail, amount, and paymentMethod are required" });
+      }
+
+      // Basic email validation to prevent abuse
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(customerEmail)) {
+        return res.status(400).json({ error: "Invalid email address" });
+      }
+
+      await sendPaymentFailedEmail({
+        customerEmail,
+        customerName: customerName || 'Customer',
+        amount: String(amount),
+        currency: currency || 'USD',
+        paymentMethod,
+        errorMessage,
+        retryUrl: 'https://a2zbookshop.com/checkout',
+      });
+
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Error sending payment failed email:", error);
+      res.status(500).json({ error: "Failed to send email" });
+    }
+  });
+
   // Customer authentication routes
-  app.post("/api/auth/register", async (req, res) => {
+  app.post("/api/auth/register", authRateLimit, async (req, res) => {
     try {
       const { firstName, lastName, email, phone, password } = req.body;
 
@@ -990,8 +2532,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      // Hash password
-      const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
+      // Hash password with bcrypt (cost factor 12)
+      const passwordHash = await bcrypt.hash(password, 12);
 
       // Create user
       const user = await storage.createEmailUser({
@@ -1035,7 +2577,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/auth/login", async (req, res) => {
+  app.post("/api/auth/login", authRateLimit, async (req, res) => {
     try {
       const { email, phone, password } = req.body;
 
@@ -1051,14 +2593,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
         user = await storage.getUserByPhone(phone);
       }
 
-      if (!user || (user.authProvider !== "email" && user.authProvider !== "phone")) {
+      // Allow password login for any user who has a password set, regardless of authProvider
+      if (!user || !user.passwordHash) {
         return res.status(401).json({ message: "Invalid credentials" });
       }
 
-      // Verify password
-      const inputPasswordHash = crypto.createHash('sha256').update(password).digest('hex');
-      if (user.passwordHash !== inputPasswordHash) {
+      // Verify password with bcrypt (supports both bcrypt and legacy SHA-256 hashes)
+      const isPasswordValid = user.passwordHash.startsWith('$2')
+        ? await bcrypt.compare(password, user.passwordHash)
+        : crypto.createHash('sha256').update(password).digest('hex') === user.passwordHash;
+      if (!isPasswordValid) {
         return res.status(401).json({ message: "Invalid credentials" });
+      }
+      // Upgrade legacy SHA-256 hash to bcrypt on successful login
+      if (!user.passwordHash.startsWith('$2')) {
+        const upgraded = await bcrypt.hash(password, 12);
+        await storage.upsertUser({ ...user, passwordHash: upgraded });
       }
 
       // Get guest cart items before login
@@ -1113,9 +2663,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/auth/logout", async (req, res) => {
     try {
       req.logout(() => {
-        (req.session as any).userId = null;
-        (req.session as any).isCustomerAuth = false;
-        res.json({ success: true });
+        req.session.destroy((err) => {
+          if (err) console.error("Session destroy error on logout:", err);
+          res.clearCookie("connect.sid");
+          res.json({ success: true });
+        });
       });
     } catch (error) {
       console.error("Logout error:", error);
@@ -1123,74 +2675,60 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Admin authentication routes
-  app.post("/api/admin/login", async (req, res) => {
+  // Delete own account — requires active session
+  app.delete("/api/auth/account", async (req: any, res) => {
     try {
-      const { username, password } = req.body;
+      const userId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
 
-      if (!username || !password) {
-        return res.status(400).json({ message: "Username and password required" });
+      if (!userId || !isCustomerAuth) {
+        return res.status(401).json({ message: "Unauthorized" });
       }
 
-      const admin = await storage.getAdminByUsername(username);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Invalid credentials" });
+      // Prevent admins from self-deleting via this endpoint
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser) {
+        return res.status(404).json({ message: "User not found" });
+      }
+      if (currentUser.role === "admin") {
+        return res.status(403).json({ message: "Admin accounts cannot be deleted via this endpoint" });
       }
 
-      // Simple password hash check (SHA256)
-      const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
+      await storage.deleteUserAccount(userId);
 
-      if (admin.passwordHash !== passwordHash) {
-        return res.status(401).json({ message: "Invalid credentials" });
-      }
-
-      // Update last login
-      await storage.updateAdminLastLogin(admin.id);
-
-      // Set admin session
-      (req.session as any).adminId = admin.id;
-      (req.session as any).isAdmin = true;
-
-      // Save session before responding
-      req.session.save((err: any) => {
-        if (err) {
-          console.error("Session save error:", err);
-          return res.status(500).json({ message: "Session save failed" });
-        }
-
-        res.json({
-          success: true,
-          admin: {
-            id: admin.id,
-            username: admin.username,
-            name: admin.name,
-            email: admin.email
-          }
+      // Destroy session after deletion
+      req.logout(() => {
+        req.session.destroy(() => {
+          res.clearCookie("connect.sid");
+          res.json({ success: true, message: "Account deleted successfully" });
         });
       });
     } catch (error) {
-      console.error("Admin login error:", error);
-      res.status(500).json({ message: "Login failed" });
+      console.error("Error deleting account:", error);
+      res.status(500).json({ message: "Failed to delete account" });
     }
+  });
+  // DEPRECATED: Old admin authentication routes (kept for backward compatibility)
+  // Admin access is now based on user role, not separate admin authentication
+  // Users with role="admin" in the users table can access admin panel
+  
+  app.post("/api/admin/login", adminLoginRateLimit, async (req, res) => {
+    return res.status(410).json({ 
+      message: "Admin login method has changed. Please login as a user with admin role.",
+      deprecated: true 
+    });
   });
 
   app.post("/api/admin/logout", async (req, res) => {
-    try {
-      (req.session as any).adminId = null;
-      (req.session as any).isAdmin = false;
-      res.json({ success: true });
-    } catch (error) {
-      console.error("Admin logout error:", error);
-      res.status(500).json({ message: "Logout failed" });
-    }
+    return res.status(410).json({ 
+      message: "Admin logout method has changed. Please use regular user logout.",
+      deprecated: true 
+    });
   });
 
-  app.post("/api/admin/change-password", async (req, res) => {
+  app.post("/api/admin/change-password", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      if (!adminId) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
+      const user = req.adminUser;
 
       const { currentPassword, newPassword } = req.body;
 
@@ -1198,21 +2736,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "Current and new password required" });
       }
 
-      const admin = await storage.getAdminById(adminId);
-      if (!admin) {
-        return res.status(404).json({ message: "Admin not found" });
+      // Verify current password from user
+      if (!user.passwordHash) {
+        return res.status(400).json({ message: "Cannot change password for this account type" });
       }
 
-      // Verify current password
-      const currentPasswordHash = crypto.createHash('sha256').update(currentPassword).digest('hex');
+      const currentPasswordValid = user.passwordHash.startsWith('$2')
+        ? await bcrypt.compare(currentPassword, user.passwordHash)
+        : crypto.createHash('sha256').update(currentPassword).digest('hex') === user.passwordHash;
 
-      if (admin.passwordHash !== currentPasswordHash) {
+      if (!currentPasswordValid) {
         return res.status(401).json({ message: "Current password is incorrect" });
       }
 
-      // Update password
-      const newPasswordHash = crypto.createHash('sha256').update(newPassword).digest('hex');
-      await storage.updateAdminPassword(adminId, newPasswordHash);
+      // Update password with bcrypt
+      const newPasswordHash = await bcrypt.hash(newPassword, 12);
+      await storage.updateUserPassword(user.id, newPasswordHash);
 
       res.json({ success: true, message: "Password updated successfully" });
     } catch (error) {
@@ -1236,26 +2775,195 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Admin session check route
-  app.get("/api/admin/user", async (req, res) => {
+  // ── Admin: Send email to customer(s) ───────────────────────────────────
+  app.post("/api/admin/send-customer-email", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      const { subject, messageContent, recipients } = req.body;
 
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
+      // Validate inputs
+      if (!subject || typeof subject !== "string" || subject.trim().length === 0) {
+        return res.status(400).json({ message: "Subject is required" });
+      }
+      if (!messageContent || typeof messageContent !== "string" || messageContent.trim().length === 0) {
+        return res.status(400).json({ message: "Message content is required" });
+      }
+      if (!Array.isArray(recipients) || recipients.length === 0) {
+        return res.status(400).json({ message: "At least one recipient is required" });
+      }
+      if (recipients.length > 500) {
+        return res.status(400).json({ message: "Maximum 500 recipients per send" });
       }
 
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
+      // Validate each recipient email
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      const validRecipients: string[] = [];
+      for (const r of recipients) {
+        const email = typeof r === "string" ? r.trim() : r?.email?.trim();
+        if (email && emailRegex.test(email) && email.length <= 254) {
+          validRecipients.push(email);
+        }
       }
+
+      if (validRecipients.length === 0) {
+        return res.status(400).json({ message: "No valid recipient email addresses found" });
+      }
+
+      const cleanSubject = subject.trim().replace(/[\r\n\0]/g, "");
+      const year = new Date().getFullYear();
+
+      // Wrap the admin's message in the branded A2Z BOOKSHOP email template
+      const buildHtml = (content: string) => `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="x-apple-disable-message-reformatting">
+  <title>${cleanSubject}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #f1f5f9; font-family: 'Segoe UI', Arial, sans-serif; -webkit-text-size-adjust: 100%; }
+    img { border: 0; display: block; max-width: 100%; }
+    table { border-collapse: collapse; mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
+    .email-wrapper { width: 100%; background: #f1f5f9; padding: 32px 16px; }
+    .email-card { width: 100%; max-width: 620px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 6px 32px rgba(0,0,0,0.10); }
+    .email-header { background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f766e 100%); padding: 48px 36px 36px; text-align: center; }
+    .email-header .brand { margin: 0 0 8px; font-size: 11px; font-weight: 700; letter-spacing: 4px; text-transform: uppercase; color: #94a3b8; }
+    .email-header h1 { margin: 0 0 10px; font-size: 28px; font-weight: 800; color: #ffffff; line-height: 1.25; }
+    .email-header .tagline { margin: 0; font-size: 15px; color: #cbd5e1; line-height: 1.6; }
+    .gradient-bar { height: 4px; background: linear-gradient(90deg, #0f766e, #0891b2, #6366f1); }
+    .email-body { padding: 36px 36px 28px; }
+    .email-body p { margin: 0 0 16px; font-size: 15px; color: #475569; line-height: 1.75; }
+    .email-body p:last-child { margin-bottom: 0; }
+    .email-body a { color: #0891b2; text-decoration: none; }
+    .email-body strong, .email-body b { color: #0f172a; }
+    .email-body h2, .email-body h3 { color: #0f172a; margin: 20px 0 10px; }
+    .email-body ul, .email-body ol { padding-left: 20px; margin: 0 0 16px; color: #475569; font-size: 15px; line-height: 1.75; }
+    .divider { border: none; border-top: 1px solid #e2e8f0; margin: 28px 0; }
+    .bottom-bar { background: #1e293b; padding: 24px 36px; text-align: center; }
+    .bottom-bar .brand-name { margin: 0 0 4px; font-size: 13px; font-weight: 700; color: #e2e8f0; letter-spacing: 1px; }
+    .bottom-bar .copy { margin: 0; font-size: 12px; color: #64748b; line-height: 1.6; }
+    .bottom-bar a { color: #60a5fa; text-decoration: none; }
+    @media only screen and (max-width: 640px) {
+      .email-wrapper { padding: 0 !important; }
+      .email-card { border-radius: 0 !important; }
+      .email-header { padding: 36px 20px 28px !important; }
+      .email-header h1 { font-size: 24px !important; }
+      .email-body { padding: 28px 20px 20px !important; }
+      .bottom-bar { padding: 20px 20px !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="email-wrapper">
+    <div class="email-card">
+      <!-- Header -->
+      <div class="email-header">
+        <p class="brand">A2Z BOOKSHOP</p>
+        <h1>${cleanSubject}</h1>
+        <p class="tagline">A message from the A2Z BOOKSHOP team</p>
+      </div>
+      <!-- Gradient bar -->
+      <div class="gradient-bar"></div>
+      <!-- Admin message content -->
+      <div class="email-body">
+        ${content}
+        <hr class="divider">
+        <p style="font-size:13px;color:#94a3b8;text-align:center;margin:0;">
+          This email was sent to you by A2Z BOOKSHOP.<br>
+          For help, contact us at <a href="mailto:support@a2zbookshop.com">support@a2zbookshop.com</a>
+        </p>
+      </div>
+      <!-- Footer -->
+      <div class="bottom-bar">
+        <p class="brand-name">A2Z BOOKSHOP</p>
+        <p class="copy">
+          &copy; ${year} A2Z BOOKSHOP. All rights reserved.<br>
+          <a href="https://a2zbookshop.com">a2zbookshop.com</a>
+        </p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+      const plainText = messageContent.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+
+      // Convert plain-text paragraphs to HTML if the message has no HTML tags
+      const contentHtml = messageContent.includes("<")
+        ? messageContent
+        : messageContent
+            .split(/\n\n+/)
+            .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
+            .join("\n");
+      const results: { email: string; success: boolean }[] = [];
+
+      for (const email of validRecipients) {
+        try {
+          const sent = await sendEmail({
+            to: email,
+            subject: cleanSubject,
+            html: buildHtml(contentHtml),
+            text: `${cleanSubject}\n\n${plainText}\n\n---\nA2Z BOOKSHOP | a2zbookshop.com\nFor help: support@a2zbookshop.com`,
+            emailType: "support",
+          });
+          results.push({ email, success: sent });
+        } catch {
+          results.push({ email, success: false });
+        }
+      }
+
+      const successCount = results.filter((r) => r.success).length;
+      const failCount = results.length - successCount;
 
       res.json({
-        id: admin.id,
-        username: admin.username,
-        name: admin.name,
-        email: admin.email
+        success: true,
+        sent: successCount,
+        failed: failCount,
+        total: results.length,
+        results,
+      });
+    } catch (error) {
+      console.error("Error sending customer emails:", error);
+      res.status(500).json({ message: "Failed to send emails" });
+    }
+  });
+
+  // Admin session check route - now checks if logged-in user has admin role
+  app.get("/api/admin/user", async (req, res) => {
+    try {
+      // Check if user is logged in (either via email or Replit auth)
+      const userId = (req.session as any)?.userId;
+      const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+      
+      let user = null;
+      
+      // Get user from email-based authentication
+      if (userId && isCustomerAuth) {
+        user = await storage.getUser(userId);
+      }
+      // Get user from Replit or OAuth authentication
+      else if (req.isAuthenticated && req.isAuthenticated()) {
+        const authenticatedUserId = getUserId(req);
+        if (authenticatedUserId) {
+          user = await storage.getUser(authenticatedUserId);
+        }
+      }
+      
+      // Check if user exists and has admin role
+      if (!user || user.role !== "admin") {
+        return res.status(403).json({ 
+          message: "Access denied. Admin privileges required.",
+          requiresAdminRole: true 
+        });
+      }
+
+      // Return user info for admin
+      res.json({
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role
       });
     } catch (error) {
       console.error("Admin session check error:", error);
@@ -1277,8 +2985,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         userId = sessionUserId;
         user = await storage.getUser(userId);
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
-        user = await storage.getUser(userId);
+        userId = getUserId(req);
+        if (userId) {
+          user = await storage.getUser(userId);
+        }
       }
 
       const {
@@ -1295,8 +3005,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
         paymentId,
         items,
         checkoutType,
-        registerPassword
+        registerPassword,
+        notificationEmail: formNotificationEmail
       } = req.body;
+
+      // If a logged-in user provided a different email in the form, always use the
+      // account email as the authoritative customerEmail so the order is tied to
+      // their account. The form email becomes an extra notification address.
+      let primaryCustomerEmail = customerEmail;
+      let notificationEmail: string | undefined = formNotificationEmail;
+
+      if (userId && user && user.email) {
+        const accountEmail = (user.email || '').toLowerCase();
+        const formEmail = (customerEmail || '').toLowerCase();
+        if (accountEmail && formEmail && accountEmail !== formEmail) {
+          primaryCustomerEmail = user.email;
+          if (!notificationEmail) notificationEmail = customerEmail;
+        }
+      }
 
       // Handle account creation during checkout
       if (checkoutType === "register" && registerPassword && !userId) {
@@ -1305,7 +3031,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           const existingUser = await storage.getUserByEmail(customerEmail);
           if (!existingUser) {
             // Create new user account
-            const passwordHash = crypto.createHash('sha256').update(registerPassword).digest('hex');
+            const passwordHash = await bcrypt.hash(registerPassword, 12);
             const [firstName, ...lastNameParts] = customerName.split(' ');
             const lastName = lastNameParts.join(' ') || '';
 
@@ -1435,7 +3161,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const order = await storage.createOrder({
         userId,
         customerName,
-        customerEmail,
+        customerEmail: primaryCustomerEmail,
         customerPhone,
         shippingAddress,
         billingAddress,
@@ -1468,8 +3194,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           console.log("Order items count:", orderWithItems.items?.length || 0);
           const emailResult = await sendOrderConfirmationEmail({
             order: orderWithItems,
-            customerEmail,
-            customerName
+            customerEmail: primaryCustomerEmail,
+            customerName,
+            notificationEmail,
           });
           console.log(`Order confirmation email result for order #${order.id}:`, emailResult);
         } else {
@@ -1480,7 +3207,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // Don't fail the order if email fails
       }
 
-      res.json({ success: true, orderId: order.id });
+      res.json({ success: true, orderId: order.id, orderNumber: order.orderNumber });
     } catch (error) {
       console.error("Error completing order:", error);
       res.status(500).json({ message: "Failed to complete order" });
@@ -1490,11 +3217,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Wishlist routes
   app.get("/api/wishlist", async (req: any, res) => {
     try {
-      if (!req.session?.userId) {
+      const userId = (req.session as any)?.userId || getUserId(req);
+      if (!userId) {
         return res.status(401).json({ error: "Authentication required" });
       }
 
-      const wishlistItems = await storage.getWishlistItems(req.session.userId);
+      const wishlistItems = await storage.getWishlistItems(userId);
       res.json(wishlistItems);
     } catch (error) {
       console.error("Error fetching wishlist:", error);
@@ -1504,7 +3232,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/wishlist", async (req: any, res) => {
     try {
-      if (!req.session?.userId) {
+      const userId = (req.session as any)?.userId || getUserId(req);
+      if (!userId) {
         return res.status(401).json({ error: "Authentication required" });
       }
 
@@ -1514,7 +3243,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       const wishlistItem = await storage.addToWishlist({
-        userId: req.session.userId,
+        userId,
         bookId: parseInt(bookId)
       });
 
@@ -1527,7 +3256,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/wishlist/:bookId", async (req: any, res) => {
     try {
-      if (!req.session?.userId) {
+      const userId = (req.session as any)?.userId || getUserId(req);
+      if (!userId) {
         return res.status(401).json({ error: "Authentication required" });
       }
 
@@ -1536,7 +3266,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ error: "Invalid book ID" });
       }
 
-      await storage.removeFromWishlist(req.session.userId, bookId);
+      await storage.removeFromWishlist(userId, bookId);
       res.json({ success: true });
     } catch (error) {
       console.error("Error removing from wishlist:", error);
@@ -1546,7 +3276,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/wishlist/check/:bookId", async (req: any, res) => {
     try {
-      if (!req.session?.userId) {
+      const userId = (req.session as any)?.userId || getUserId(req);
+      if (!userId) {
         return res.json({ inWishlist: false });
       }
 
@@ -1555,7 +3286,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ error: "Invalid book ID" });
       }
 
-      const inWishlist = await storage.isInWishlist(req.session.userId, bookId);
+      const inWishlist = await storage.isInWishlist(userId, bookId);
       res.json({ inWishlist });
     } catch (error) {
       console.error("Error checking wishlist:", error);
@@ -1591,20 +3322,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Admin-only store settings routes
-  app.get('/api/settings/store', async (req: any, res) => {
+  app.get('/api/settings/store', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const settings = await storage.getStoreSettings();
       res.json(settings);
     } catch (error) {
@@ -1613,22 +3332,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put('/api/settings/store', async (req: any, res) => {
+  app.put('/api/settings/store', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { storeName, storeEmail, storeDescription, storePhone, currency, storeAddress } = req.body;
 
+      // Preserve giftFeatureEnabled from existing settings
+      const existing = await storage.getStoreSettings();
       const updatedSettings = await storage.upsertStoreSettings({
         storeName,
         storeEmail,
@@ -1636,6 +3345,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         storePhone,
         currency,
         storeAddress,
+        giftFeatureEnabled: existing?.giftFeatureEnabled ?? true,
       });
 
       res.json(updatedSettings);
@@ -1645,21 +3355,44 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Shipping rates routes
-  app.get('/api/shipping-rates', async (req: any, res) => {
+  // Public: check if gift feature is enabled
+  app.get('/api/gift-feature-status', async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      const settings = await storage.getStoreSettings();
+      res.json({ enabled: settings?.giftFeatureEnabled ?? true });
+    } catch (error) {
+      console.error("Error fetching gift feature status:", error);
+      res.status(500).json({ message: "Failed to fetch gift feature status" });
+    }
+  });
 
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
+  // Admin: toggle gift feature on/off
+  app.put('/api/admin/gift-feature-toggle', requireAdminAuth, async (req: any, res) => {
+    try {
+      const { enabled } = req.body;
+      if (typeof enabled !== 'boolean') {
+        return res.status(400).json({ message: "enabled must be a boolean" });
       }
+      const settings = await storage.getStoreSettings();
+      const updated = await storage.upsertStoreSettings({
+        storeName: settings?.storeName ?? "A2Z BOOKSHOP",
+        storeEmail: settings?.storeEmail ?? "hello@a2zbookshop.com",
+        storeDescription: settings?.storeDescription ?? null,
+        storePhone: settings?.storePhone ?? null,
+        currency: settings?.currency ?? "EUR",
+        storeAddress: settings?.storeAddress ?? null,
+        giftFeatureEnabled: enabled,
+      });
+      res.json({ enabled: updated.giftFeatureEnabled });
+    } catch (error) {
+      console.error("Error toggling gift feature:", error);
+      res.status(500).json({ message: "Failed to toggle gift feature" });
+    }
+  });
 
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
+  // Shipping rates routes
+  app.get('/api/shipping-rates', requireAdminAuth, async (req: any, res) => {
+    try {
       const rates = await storage.getShippingRates();
       res.json(rates);
     } catch (error) {
@@ -1686,20 +3419,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post('/api/shipping-rates', async (req: any, res) => {
+  app.post('/api/shipping-rates', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { countryCode, countryName, shippingCost, minDeliveryDays, maxDeliveryDays, isDefault, isActive } = req.body;
 
       const newRate = await storage.createShippingRate({
@@ -1719,20 +3440,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put('/api/shipping-rates/:id', async (req: any, res) => {
+  app.put('/api/shipping-rates/:id', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { id } = req.params;
       const { countryCode, countryName, shippingCost, minDeliveryDays, maxDeliveryDays, isDefault, isActive } = req.body;
 
@@ -1753,20 +3462,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete('/api/shipping-rates/:id', async (req: any, res) => {
+  app.delete('/api/shipping-rates/:id', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { id } = req.params;
       await storage.deleteShippingRate(parseInt(id));
       res.json({ message: "Shipping rate deleted successfully" });
@@ -1776,20 +3473,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post('/api/shipping-rates/:id/set-default', async (req: any, res) => {
+  app.post('/api/shipping-rates/:id/set-default', requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { id } = req.params;
       await storage.setDefaultShippingRate(parseInt(id));
       res.json({ message: "Default shipping rate updated successfully" });
@@ -1848,7 +3533,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       const user = await storage.getUser(userId);
@@ -1892,7 +3577,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       const user = await storage.getUser(userId);
@@ -1942,6 +3627,36 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  app.post("/api/toggleCategoryHomepage", async (req: any, res) => {
+    try {
+      const sessionUserId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      let userId = null;
+
+      if (sessionUserId && isCustomerAuth) {
+        userId = sessionUserId;
+      } else if (req.isAuthenticated && req.isAuthenticated()) {
+        userId = getUserId(req);
+      }
+
+      const user = await storage.getUser(userId);
+      if (user?.role !== "admin") {
+        return res.status(403).json({ message: "Admin access required" });
+      }
+
+      const { id, showOnHomepage } = req.body;
+      if (!id || typeof showOnHomepage !== "boolean") {
+        return res.status(400).json({ message: "id and showOnHomepage (boolean) are required" });
+      }
+
+      const updatedCategory = await storage.updateCategory(id, { showOnHomepage });
+      res.json(updatedCategory);
+    } catch (error) {
+      console.error("Error toggling category homepage visibility:", error);
+      res.status(500).json({ message: "Failed to update category" });
+    }
+  });
+
   app.post("/api/deleteCategory", async (req: any, res) => {
     try {
       const sessionUserId = (req.session as any).userId;
@@ -1951,7 +3666,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       const user = await storage.getUser(userId);
@@ -1968,12 +3683,105 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (booksWithCategory && booksWithCategory.books && booksWithCategory.books.length > 0) {
         return res.status(400).json({ message: "Cannot delete category: It is associated with one or more books." });
       }
+      // Also check junction table (covers out-of-stock books)
+      const inUse = await storage.isCategoryInUse(id);
+      if (inUse) {
+        return res.status(400).json({ message: "Cannot delete category: It is associated with one or more books." });
+      }
 
-      await storage.deleteCategory(id);
+      // Get IP address for audit logging
+      const ipAddress = req.ip || req.connection?.remoteAddress;
+
+      await storage.deleteCategory(id, undefined, ipAddress);
       res.json({ success: true, message: "Category deleted successfully" });
     } catch (error) {
       console.log("error", error);
       res.status(500).json({ message: "Failed to delete category" });
+    }
+  });
+
+  // Subcategories routes
+  app.get("/api/subcategories", async (req, res) => {
+    try {
+      const categoryId = req.query.categoryId ? Number(req.query.categoryId) : undefined;
+      const subs = await storage.getSubCategories(categoryId);
+      res.json(subs);
+    } catch (error) {
+      console.error("Error fetching subcategories:", error);
+      res.status(500).json({ message: "Failed to fetch subcategories" });
+    }
+  });
+
+  app.post("/api/createSubCategory", async (req: any, res) => {
+    try {
+      const sessionUserId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      let userId = null;
+      if (sessionUserId && isCustomerAuth) userId = sessionUserId;
+      else if (req.isAuthenticated && req.isAuthenticated()) userId = getUserId(req);
+      const user = await storage.getUser(userId);
+      if (user?.role !== "admin") return res.status(403).json({ message: "Admin access required" });
+
+      const data = insertSubCategorySchema.parse(req.body);
+      // Auto-generate unique slug
+      let slug = (data.slug || data.name).toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').trim();
+      const all = await storage.getSubCategories();
+      if (all.some(s => s.slug === slug)) {
+        return res.status(400).json({ message: "Slug already exists" });
+      }
+      const sub = await storage.createSubCategory({ ...data, slug });
+      res.json(sub);
+    } catch (error) {
+      if (error instanceof z.ZodError) return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      console.error("Error creating subcategory:", error);
+      res.status(500).json({ message: "Failed to create subcategory" });
+    }
+  });
+
+  app.post("/api/updateSubCategory", async (req: any, res) => {
+    try {
+      const sessionUserId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      let userId = null;
+      if (sessionUserId && isCustomerAuth) userId = sessionUserId;
+      else if (req.isAuthenticated && req.isAuthenticated()) userId = getUserId(req);
+      const user = await storage.getUser(userId);
+      if (user?.role !== "admin") return res.status(403).json({ message: "Admin access required" });
+
+      const { id, ...rest } = req.body;
+      if (!id) return res.status(400).json({ message: "Subcategory id is required" });
+      const data = insertSubCategorySchema.parse(rest);
+      let slug = (data.slug || data.name).toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').trim();
+      const all = await storage.getSubCategories();
+      if (all.some(s => s.slug === slug && s.id !== id)) {
+        return res.status(400).json({ message: "Slug already exists" });
+      }
+      const updated = await storage.updateSubCategory(id, { ...data, slug });
+      res.json(updated);
+    } catch (error) {
+      if (error instanceof z.ZodError) return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      console.error("Error updating subcategory:", error);
+      res.status(500).json({ message: "Failed to update subcategory" });
+    }
+  });
+
+  app.post("/api/deleteSubCategory", async (req: any, res) => {
+    try {
+      const sessionUserId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      let userId = null;
+      if (sessionUserId && isCustomerAuth) userId = sessionUserId;
+      else if (req.isAuthenticated && req.isAuthenticated()) userId = getUserId(req);
+      const user = await storage.getUser(userId);
+      if (user?.role !== "admin") return res.status(403).json({ message: "Admin access required" });
+
+      const { id } = req.body;
+      if (!id) return res.status(400).json({ message: "Subcategory id is required" });
+      await storage.deleteSubCategory(id);
+      res.json({ success: true, message: "Subcategory deleted successfully" });
+    } catch (error) {
+      console.error("Error deleting subcategory:", error);
+      res.status(500).json({ message: "Failed to delete subcategory" });
     }
   });
 
@@ -1982,7 +3790,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const {
         categoryId,
+        subCategoryId,
         condition,
+        binding,
         featured,
         bestseller,
         trending,
@@ -1996,11 +3806,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         offset,
         sortBy,
         sortOrder,
+        includeOutOfStock,
+        includeHidden,
       } = req.query;
 
       const options = {
         categoryId: categoryId ? parseInt(categoryId as string) : undefined,
+        subCategoryId: subCategoryId ? parseInt(subCategoryId as string) : undefined,
         condition: condition as string,
+        binding: binding as string,
         featured: featured === "true" ? true : featured === "false" ? false : undefined,
         bestseller: bestseller === "true" ? true : bestseller === "false" ? false : undefined,
         trending: trending === "true" ? true : trending === "false" ? false : undefined,
@@ -2008,6 +3822,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         boxSet: boxSet === "true" ? true : boxSet === "false" ? false : undefined,
         search: search as string,
         titleOnly: titleOnly === "true" ? true : undefined,
+        includeOutOfStock: includeOutOfStock === "true" ? true : undefined,
+        includeHidden: includeHidden === "true" ? true : undefined,
         minPrice: minPrice ? parseFloat(minPrice as string) : undefined,
         maxPrice: maxPrice ? parseFloat(maxPrice as string) : undefined,
         limit: limit ? parseInt(limit as string) : undefined,
@@ -2029,7 +3845,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Search suggestions endpoint
+  // Search suggestions endpoint (legacy - kept for compatibility)
   app.get("/api/books/search-suggestions", async (req, res) => {
     try {
       const { q } = req.query;
@@ -2045,9 +3861,271 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Rich search preview endpoint - returns books with cover images
+  app.get("/api/books/search-preview", async (req, res) => {
+    try {
+      const { q } = req.query;
+      if (!q || typeof q !== 'string' || q.length < 2) {
+        return res.json({ books: [] });
+      }
+
+      const result = await storage.getBooks({
+        search: q,
+        limit: 6,
+        sortBy: "bestseller",
+        sortOrder: "desc",
+        includeOutOfStock: false,
+      });
+
+      const books = result.books.map((b: any) => ({
+        id: b.id,
+        title: b.title,
+        author: b.author,
+        imageUrl: b.imageUrl || null,
+        price: b.price,
+      }));
+
+      res.json({ books });
+    } catch (error) {
+      console.error("Error fetching search preview:", error);
+      res.status(500).json({ message: "Failed to fetch search preview" });
+    }
+  });
+
+  // ── ISBN uniqueness check ──────────────────────────────────────────────────
+  app.get('/api/books/check-isbn', requireAdminAuth, async (req: any, res) => {
+    try {
+      const { isbn, excludeId } = req.query;
+      if (!isbn || typeof isbn !== 'string') {
+        return res.status(400).json({ message: 'ISBN is required' });
+      }
+      const cleanIsbn = isbn.replace(/[\s\-]/g, '').toLowerCase();
+      const result = await storage.getBooks({
+        search: cleanIsbn,
+        limit: 20,
+        includeOutOfStock: true,
+        includeHidden: true,
+      });
+      const duplicate = result.books.find((b: any) => {
+        const bookIsbn = (b.isbn || '').replace(/[\s\-]/g, '').toLowerCase();
+        return bookIsbn === cleanIsbn &&
+          (!excludeId || b.id !== parseInt(excludeId as string, 10));
+      });
+      res.json({ exists: !!duplicate });
+    } catch (error) {
+      console.error('Error checking ISBN:', error);
+      res.status(500).json({ message: 'Failed to check ISBN' });
+    }
+  });
+
+  app.get('/api/books/template', requireAdminAuth, async (req: any, res) => {
+    try {
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'BookBazaar Admin';
+
+      // ── Sheet 1: Import Template ──────────────────────────────────────────
+      const ws = wb.addWorksheet('Import Template', {
+        views: [{ state: 'frozen', ySplit: 2 }], // freeze title row + header row
+      });
+
+      // Column definitions (key, header label, width)
+      const cols = [
+        { key: 'id',             header: 'ID',            width: 10 },
+        { key: 'title',          header: 'Title',         width: 32 },
+        { key: 'author',         header: 'Author',        width: 28 },
+        { key: 'isbn',           header: 'ISBN',          width: 18 },
+        { key: 'price',          header: 'Price',         width: 12 },
+        { key: 'cost price',     header: 'Cost Price',    width: 14 },
+        { key: 'category',       header: 'Category',      width: 20 },
+        { key: 'categories',     header: 'Categories',    width: 30 },
+        { key: 'subcategory',    header: 'Subcategory',   width: 22 },
+        { key: 'condition',      header: 'Condition',     width: 18 },
+        { key: 'binding',        header: 'Binding',       width: 18 },
+        { key: 'description',    header: 'Description',   width: 50 },
+        { key: 'publisher',      header: 'Publisher',     width: 22 },
+        { key: 'published year', header: 'Published Year',width: 16 },
+        { key: 'pages',          header: 'Pages',         width: 10 },
+        { key: 'language',       header: 'Language',      width: 14 },
+        { key: 'edition',        header: 'Edition',       width: 12 },
+        { key: 'weight',         header: 'Weight',        width: 12 },
+        { key: 'dimensions',     header: 'Dimensions',    width: 24 },
+        { key: 'stock',          header: 'Stock',         width: 10 },
+        { key: 'featured',       header: 'Featured',      width: 12 },
+        { key: 'bestseller',     header: 'Bestseller',    width: 13 },
+        { key: 'trending',       header: 'Trending',      width: 12 },
+        { key: 'new arrival',    header: 'New Arrival',   width: 13 },
+        { key: 'box set',        header: 'Box Set',       width: 11 },
+        { key: 'hidden',         header: 'Hidden',        width: 11 },
+        { key: 'image url',      header: 'Image URL',     width: 36 },
+        { key: 'image url 2',    header: 'Image URL 2',   width: 36 },
+        { key: 'image url 3',    header: 'Image URL 3',   width: 36 },
+      ];
+      ws.columns = cols;
+
+      // Row 1 — decorative title banner
+      ws.insertRow(1, []);
+      const titleCell = ws.getCell('A1');
+      titleCell.value = 'BookBazaar - Bulk Import Template';
+      titleCell.font = { name: 'Calibri', size: 15, bold: true, color: { argb: 'FFFFFFFF' } };
+      titleCell.alignment = { horizontal: 'left', vertical: 'middle' };
+      titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
+      ws.mergeCells(1, 1, 1, cols.length);
+      ws.getRow(1).height = 32;
+
+      // Row 2 — column headers (now pushed to row 2 after insert)
+      const headerRow = ws.getRow(2);
+      headerRow.height = 24;
+      headerRow.eachCell((cell: any) => {
+        cell.font  = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E6DA4' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: false };
+        cell.border = {
+          bottom: { style: 'medium', color: { argb: 'FF1E3A5F' } },
+          right:  { style: 'thin',   color: { argb: 'FF5B9BD5' } },
+        };
+      });
+
+      // Row 3 — example data (light blue tint)
+      const exampleData = {
+        id: '',
+        title: 'The Great Gatsby', author: 'F. Scott Fitzgerald', isbn: '9780743273565',
+        price: 12.99, 'cost price': 7.50,
+        category: 'Fiction', categories: 'Fiction, Classics', subcategory: 'American Literature',
+        condition: 'New', binding: 'Paperback',
+        description: 'A story of the fabulously wealthy Jay Gatsby.',
+        publisher: 'Scribner', 'published year': 2004, pages: 180, language: 'English', edition: '1st',
+        weight: 0.25, dimensions: '19.8 x 12.9 x 1.1 cm', stock: 50,
+        featured: 'yes', bestseller: 'yes', trending: 'no', 'new arrival': 'no', 'box set': 'no', hidden: 'no',
+        'image url': '', 'image url 2': '', 'image url 3': '',
+      };
+      const exRow = ws.addRow(exampleData);
+      exRow.height = 20;
+      exRow.eachCell((cell: any) => {
+        cell.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF1F3864' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCE6F1' } };
+        cell.alignment = { vertical: 'middle', wrapText: false };
+        cell.border = { bottom: { style: 'thin', color: { argb: 'FFB8CCE4' } }, right: { style: 'hair', color: { argb: 'FFB8CCE4' } } };
+      });
+
+      // Label the example row in column A
+      const exLabelCell = ws.getCell(`A${exRow.number}`);
+      exLabelCell.note = '⬅ This is an example row — replace or delete it before importing.';
+
+      // Rows 4–53 — 50 blank data rows with alternating subtle fill
+      for (let i = 0; i < 50; i++) {
+        const r = ws.addRow({});
+        r.height = 18;
+        const bgColor = i % 2 === 0 ? 'FFFFFFFF' : 'FFF7FBFF';
+        r.eachCell({ includeEmpty: true }, (cell: any, colNum: number) => {
+          if (colNum > cols.length) return;
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgColor } };
+          cell.font = { name: 'Calibri', size: 10 };
+          cell.alignment = { vertical: 'middle' };
+          cell.border = { right: { style: 'hair', color: { argb: 'FFD9E1F2' } }, bottom: { style: 'hair', color: { argb: 'FFD9E1F2' } } };
+        });
+      }
+
+      // ── Sheet 2: Column Reference ─────────────────────────────────────────
+      const ref = wb.addWorksheet('Column Reference', {
+        views: [{ state: 'frozen', ySplit: 2 }],
+      });
+      ref.columns = [
+        { header: '#',                    key: 'num',    width: 6  },
+        { header: 'Column Name',          key: 'col',    width: 22 },
+        { header: 'Import Header (exact)',key: 'hdr',    width: 22 },
+        { header: 'Required?',            key: 'req',    width: 12 },
+        { header: 'Accepted Values / Notes', key: 'notes', width: 58 },
+      ];
+
+      // Title banner on ref sheet
+      ref.insertRow(1, []);
+      const refTitle = ref.getCell('A1');
+      refTitle.value = 'Column Reference - BookBazaar Bulk Import';
+      refTitle.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+      refTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
+      refTitle.alignment = { horizontal: 'left', vertical: 'middle' };
+      ref.mergeCells(1, 1, 1, 5);
+      ref.getRow(1).height = 30;
+
+      // Style header row on ref sheet
+      const refHeaderRow = ref.getRow(2);
+      refHeaderRow.height = 22;
+      refHeaderRow.eachCell((cell: any) => {
+        cell.font  = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E6DA4' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = { bottom: { style: 'medium', color: { argb: 'FF1E3A5F' } } };
+      });
+
+      const refData = [
+        [1,  'ID',            'id',             'NO',  'Leave blank for new books; fill with exported ID to update an existing book'],
+        [2,  'Title',        'title',          'YES', 'Book title'],
+        [3,  'Author',       'author',         'NO',  'Defaults to "Unknown Author" if blank'],
+        [4,  'ISBN',         'isbn',           'NO',  '10 or 13 digit ISBN'],
+        [5,  'Price',        'price',          'YES', 'Selling price — number e.g. 12.99'],
+        [6,  'Cost Price',   'cost price',     'NO',  'Cost / purchase price'],
+        [7,  'Category',     'category',       'NO',  'Primary category name (must match exactly)'],
+        [8,  'Categories',   'categories',     'NO',  'Comma-separated list for multi-category e.g. Fiction, Classics'],
+        [9,  'Subcategory',  'subcategory',    'NO',  'Subcategory name (must match existing)'],
+        [10, 'Condition',    'condition',      'NO',  'New / Used - Good / Used - Acceptable / Used - Poor'],
+        [11, 'Binding',      'binding',        'NO',  'Paperback / Hardcover / Mass Market Paperback / No Binding'],
+        [12, 'Description',  'description',    'NO',  'Full book description'],
+        [13, 'Publisher',    'publisher',      'NO',  'Publisher name'],
+        [14, 'Published Year','published year','NO',  '4-digit year e.g. 2023'],
+        [15, 'Pages',        'pages',          'NO',  'Number of pages'],
+        [16, 'Language',     'language',       'NO',  'Defaults to English'],
+        [17, 'Edition',      'edition',        'NO',  'e.g. 1st, 2nd, Revised'],
+        [18, 'Weight',       'weight',         'NO',  'Weight in kg e.g. 0.35'],
+        [19, 'Dimensions',   'dimensions',     'NO',  'e.g. 20.3 x 13.5 x 1.8 cm'],
+        [20, 'Stock',        'stock',          'NO',  'Units in stock (number)'],
+        [21, 'Featured',     'featured',       'NO',  'yes / no'],
+        [22, 'Bestseller',   'bestseller',     'NO',  'yes / no'],
+        [23, 'Trending',     'trending',       'NO',  'yes / no'],
+        [24, 'New Arrival',  'new arrival',    'NO',  'yes / no'],
+        [25, 'Box Set',      'box set',        'NO',  'yes / no'],
+        [26, 'Hidden',       'hidden',         'NO',  'yes = hidden from storefront; no = visible'],
+        [27, 'Image URL',    'image url',      'NO',  'Full URL to primary product image'],
+        [28, 'Image URL 2',  'image url 2',    'NO',  'Full URL to second product image'],
+        [29, 'Image URL 3',  'image url 3',    'NO',  'Full URL to third product image'],
+      ];
+
+      refData.forEach(([num, label, hdr, req, notes], i) => {
+        const r = ref.addRow({ num, col: label, hdr, req, notes });
+        r.height = 18;
+        const bg = i % 2 === 0 ? 'FFFFFFFF' : 'FFF0F4FA';
+        r.eachCell((cell: any) => {
+          cell.font = { name: 'Calibri', size: 10 };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+          cell.alignment = { vertical: 'middle', wrapText: false };
+          cell.border = { bottom: { style: 'hair', color: { argb: 'FFD9E1F2' } } };
+        });
+        // Highlight Required column
+        const reqCell = r.getCell('req');
+        if (req === 'YES') {
+          reqCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFCC0000' } };
+        } else {
+          reqCell.font = { name: 'Calibri', size: 10, color: { argb: 'FF4F7F4F' } };
+        }
+        // Style the exact header column in monospace-ish
+        r.getCell('hdr').font = { name: 'Courier New', size: 10, color: { argb: 'FF1F3864' } };
+      });
+
+      const buffer = await wb.xlsx.writeBuffer();
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', 'attachment; filename="book_import_template.xlsx"');
+      res.send(buffer);
+    } catch (error) {
+      console.error("Template download error:", error);
+      res.status(500).json({ message: "Failed to download template" });
+    }
+  });
+
   app.get("/api/books/:id", async (req, res) => {
     try {
       const id = parseInt(req.params.id);
+      if (isNaN(id)) {
+        return res.status(400).json({ message: "Invalid book ID" });
+      }
       const book = await storage.getBookById(id);
       if (!book) {
         return res.status(404).json({ message: "Book not found" });
@@ -2059,31 +4137,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/books", async (req: any, res) => {
+  app.post("/api/books", requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin session first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-      } else if (req.isAuthenticated && req.isAuthenticated()) {
-        // Fallback to Replit auth
-        const userId = req.user.claims.sub;
-        const user = await storage.getUser(userId);
-        if (user?.role !== "admin") {
-          return res.status(403).json({ message: "Admin access required" });
-        }
-      } else {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const bookData = insertBookSchema.parse(req.body);
+      const { categoryIds, ...bookBody } = req.body;
+      const bookData = insertBookSchema.parse(bookBody);
       const book = await storage.createBook(bookData);
-      res.json(book);
+      // Set multi-category assignments
+      if (Array.isArray(categoryIds) && categoryIds.length > 0) {
+        await storage.setBookCategories(book.id, categoryIds.map(Number));
+      }
+      const updatedBook = await storage.getBookById(book.id);
+      res.json(updatedBook ?? book);
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: "Invalid data", errors: error.errors });
@@ -2093,32 +4157,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/books/:id", async (req: any, res) => {
+  app.put("/api/books/:id", requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin session first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-      } else if (req.isAuthenticated && req.isAuthenticated()) {
-        // Fallback to Replit auth
-        const userId = req.user.claims.sub;
-        const user = await storage.getUser(userId);
-        if (user?.role !== "admin") {
-          return res.status(403).json({ message: "Admin access required" });
-        }
-      } else {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
       const id = parseInt(req.params.id);
-      const bookData = insertBookSchema.partial().parse(req.body);
+      const { categoryIds, ...bookBody } = req.body;
+      const bookData = insertBookSchema.partial().parse(bookBody);
       const book = await storage.updateBook(id, bookData);
-      res.json(book);
+      // Update multi-category assignments
+      if (Array.isArray(categoryIds)) {
+        await storage.setBookCategories(book.id, categoryIds.map(Number));
+      }
+      const updatedBook = await storage.getBookById(book.id);
+      res.json(updatedBook ?? book);
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: "Invalid data", errors: error.errors });
@@ -2128,34 +4178,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/books/:id", async (req: any, res) => {
+  app.patch("/api/books/:id/visibility", requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin session first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      const id = parseInt(req.params.id);
+      if (isNaN(id)) return res.status(400).json({ message: "Invalid book ID" });
+      const book = await storage.getBookById(id);
+      if (!book) return res.status(404).json({ message: "Book not found" });
+      const updated = await storage.updateBook(id, { isHidden: !book.isHidden });
+      res.json({ id: updated.id, isHidden: updated.isHidden });
+    } catch (error) {
+      console.error("Error toggling book visibility:", error);
+      res.status(500).json({ message: "Failed to update visibility" });
+    }
+  });
 
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-      } else if (req.isAuthenticated && req.isAuthenticated()) {
-        // Fallback to Replit auth
-        const userId = req.user.claims.sub;
-        const user = await storage.getUser(userId);
-        if (user?.role !== "admin") {
-          return res.status(403).json({ message: "Admin access required" });
-        }
-      } else {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
+  app.delete("/api/books/:id", requireAdminAuth, async (req: any, res) => {
+    try {
       const id = parseInt(req.params.id);
       if (isNaN(id)) {
         return res.status(400).json({ message: "Invalid book ID" });
       }
 
-      await storage.deleteBook(id);
+      // Get IP address for audit logging
+      const ipAddress = req.ip || req.connection?.remoteAddress;
+
+      await storage.deleteBook(id, req.adminUser.id, ipAddress);
       res.json({ message: "Book deleted successfully" });
     } catch (error) {
       console.error("Error deleting book:", error);
@@ -2170,28 +4217,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Image upload route for book covers
-  app.post("/api/books/upload-image", imageUpload.single('image'), async (req: any, res) => {
+  app.post("/api/books/upload-image", imageUpload.single('image'), requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin session first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-      } else if (req.isAuthenticated && req.isAuthenticated()) {
-        // Fallback to Replit auth
-        const userId = req.user.claims.sub;
-        const user = await storage.getUser(userId);
-        if (user?.role !== "admin") {
-          return res.status(403).json({ message: "Admin access required" });
-        }
-      } else {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
       if (!req.file) {
         return res.status(400).json({ message: "No image file provided" });
       }
@@ -2258,28 +4285,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
 
   // Banner image upload route
-  app.post("/api/banners/upload", imageUpload.single('image'), async (req: any, res) => {
+  app.post("/api/banners/upload", imageUpload.single('image'), requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin session first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-      } else if (req.isAuthenticated && req.isAuthenticated()) {
-        // Fallback to Replit auth
-        const userId = req.user.claims.sub;
-        const user = await storage.getUser(userId);
-        if (user?.role !== "admin") {
-          return res.status(403).json({ message: "Admin access required" });
-        }
-      } else {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
       if (!req.file) {
         return res.status(400).json({ message: "No image file provided" });
       }
@@ -2362,7 +4369,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       console.log("Cart - userId:", userId, "sessionUserId:", sessionUserId, "isCustomerAuth:", isCustomerAuth);
@@ -2390,7 +4397,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
               categoryId: giftItem.category?.id || null
             },
             quantity: 1,
-            isGift: true
+            isGift: true,
+            engraving: giftItem.engraving || false,
+            engravingMessage: giftItem.engravingMessage || null
           });
         }
 
@@ -2435,7 +4444,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
               imageUrl: giftItem.imageUrl
             },
             quantity: 1,
-            isGift: true
+            isGift: true,
+            engraving: giftItem.engrave || false,
+            engravingMessage: giftItem.engravingMessage || null
           });
         }
 
@@ -2461,7 +4472,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       console.log("Cart ADD - userId:", userId, "sessionUserId:", sessionUserId);
@@ -2530,7 +4541,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       if (userId) {
@@ -2569,7 +4580,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       if (userId) {
@@ -2610,7 +4621,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       if (userId) {
@@ -2630,101 +4641,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Gift cart management routes
-  // app.post("/api/cart/gift", async (req: any, res) => {
-  //   try {
-  //     const { giftId, name, type, imageUrl, price, quantity, giftCategoryId } = req.body;
-
-  //     console.log("Gift cart request received:", {
-  //       giftId, name, type, giftCategoryId,
-  //       hasGiftId: !!giftId,
-  //       hasGiftCategoryId: !!giftCategoryId
-  //     });
-
-  //     // Check for authenticated user first
-  //     const sessionUserId = (req.session as any).userId;
-  //     const isCustomerAuth = (req.session as any).isCustomerAuth;
-  //     let userId = null;
-
-  //     if (sessionUserId && isCustomerAuth) {
-  //       userId = sessionUserId;
-  //     } else if (req.isAuthenticated && req.isAuthenticated()) {
-  //       userId = req.user.claims.sub;
-  //     }
-
-  //     // Check if user has any books in cart before allowing gift
-  //     let hasBooks = false;
-  //     if (userId) {
-  //       const cartItems = await storage.getCartItems(userId);
-  //       hasBooks = hasNonGiftBooks(cartItems);
-  //     } else {
-  //       const guestCart = (req.session as any).guestCart || [];
-  //       hasBooks = hasNonGiftBooks(guestCart);
-  //     }
-
-  //     if (!hasBooks) {
-  //       return res.status(400).json({ message: "You must have at least one book in your cart to select a gift" });
-  //     }
-
-  //     let giftItem;
-
-  //     // Handle gift category selection
-  //     if (giftCategoryId) {
-  //       console.log("Processing gift category selection:", giftCategoryId);
-
-  //       // Debug: Check if method exists
-  //       console.log("Storage methods available:", Object.getOwnPropertyNames(storage));
-  //       console.log("getGiftCategoryById exists:", typeof storage.getGiftCategoryById);
-
-  //       // Get the gift category details
-  //       const giftCategory = await storage.getGiftCategoryById(giftCategoryId);
-  //       if (!giftCategory) {
-  //         return res.status(404).json({ message: "Gift category not found" });
-  //       }
-
-  //       giftItem = {
-  //         giftId: giftCategory.id,
-  //         name: giftCategory.name,
-  //         type: giftCategory.type,
-  //         imageUrl: giftCategory.imageUrl,
-  //         price: 0, // Always free
-  //         quantity: 1, // Always 1
-  //         isGift: true
-  //       };
-  //     } else {
-  //       // Handle individual gift item selection
-  //       giftItem = {
-  //         giftId,
-  //         name,
-  //         type,
-  //         imageUrl,
-  //         price: 0, // Always free
-  //         quantity: 1, // Always 1
-  //         isGift: true
-  //       };
-  //     }
-
-  //     console.log("Gift item created:", giftItem);
-
-  //     if (userId) {
-  //       // For authenticated users, store in database session or custom field
-  //       // For now, use session storage
-  //       (req.session as any).giftItem = giftItem;
-  //     } else {
-  //       // For guest users, store in session
-  //       (req.session as any).giftItem = giftItem;
-  //     }
-
-  //     res.json({ message: "Gift added to cart", gift: giftItem });
-  //   } catch (error) {
-  //     console.error("Error adding gift to cart:", error);
-  //     res.status(500).json({ message: "Failed to add gift to cart" });
-  //   }
-  // });
-
-
-
-
   app.post("/api/cart/gift", async (req: any, res) => {
     try {
       const { giftId, giftCategoryId, quantity, engrave, engravingMessage } = req.body;
@@ -2736,7 +4652,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
 
@@ -2772,35 +4688,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // app.delete("/api/cart/gift", async (req: any, res) => {
-  //   try {
-  //     // Check for authenticated user first
-  //     const sessionUserId = (req.session as any).userId;
-  //     const isCustomerAuth = (req.session as any).isCustomerAuth;
-  //     let userId = null;
-
-  //     if (sessionUserId && isCustomerAuth) {
-  //       userId = sessionUserId;
-  //     } else if (req.isAuthenticated && req.isAuthenticated()) {
-  //       userId = req.user.claims.sub;
-  //     }
-
-  //     if (userId) {
-  //       // Remove gift from authenticated user's session
-  //       (req.session as any).giftItem = null;
-  //     } else {
-  //       // Remove gift from guest session
-  //       (req.session as any).giftItem = null;
-  //     }
-
-  //     res.json({ message: "Gift removed from cart" });
-  //   } catch (error) {
-  //     console.error("Error removing gift from cart:", error);
-  //     res.status(500).json({ message: "Failed to remove gift from cart" });
-  //   }
-  // });
-
-
   app.delete("/api/removeGift", async (req: any, res) => {
     try {
       // Get user ID from session/auth (adjust as needed for your auth system)
@@ -2811,7 +4698,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       if (!userId || typeof userId !== 'string') {
@@ -2830,17 +4717,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Orders routes
   app.get("/api/orders", async (req: any, res) => {
     try {
-      // Check for admin session authentication first
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      // Resolve user from session (email auth) OR passport OAuth
+      const sessionUserId = (req.session as any)?.userId;
+      const isCustomerAuth = (req.session as any)?.isCustomerAuth;
+      const oauthUserId = getUserId(req);
 
-      if (adminId && isAdmin) {
-        // Admin can see all orders
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
+      let user = null;
+      let userIdToUse: string | null = null;
 
+      if (sessionUserId && isCustomerAuth) {
+        user = await storage.getUser(sessionUserId);
+        userIdToUse = sessionUserId;
+      } else if (oauthUserId) {
+        user = await storage.getUser(oauthUserId);
+        userIdToUse = oauthUserId;
+      }
+
+      // If not authenticated at all, return 401
+      if (!user) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
+
+      // If user has admin role, they can see all orders
+      if (user.role === "admin") {
         const options: any = {};
         // Add query parameters
         if (req.query.status) options.status = req.query.status as string;
@@ -2851,15 +4750,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.json(result);
       }
 
-      // Check for regular user authentication
-      if (!req.isAuthenticated || !req.isAuthenticated()) {
-        return res.status(401).json({ message: "Unauthorized" });
-      }
-
-      const userId = req.user.claims.sub;
-      const user = await storage.getUser(userId);
-
-      const options: any = { userId }; // Regular users can only see their own orders
+      // Regular users can only see their own orders
+      const options: any = { userId: userIdToUse }; // Regular users can only see their own orders
 
       // Add query parameters
       if (req.query.status) options.status = req.query.status as string;
@@ -2882,28 +4774,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Order not found" });
       }
 
-      // Check for admin session authentication
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      // Resolve user from session (email auth) OR passport OAuth
+      const sessionUserIdForOrder = (req.session as any)?.userId;
+      const isCustomerAuthForOrder = (req.session as any)?.isCustomerAuth;
+      const oauthUserIdForOrder = getUserId(req);
 
-      if (adminId && isAdmin) {
-        // Admin can access any order
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
-        return res.json(order);
+      let user = null;
+      let userIdToUse: string | null = null;
+
+      if (sessionUserIdForOrder && isCustomerAuthForOrder) {
+        user = await storage.getUser(sessionUserIdForOrder);
+        userIdToUse = sessionUserIdForOrder;
+      } else if (oauthUserIdForOrder) {
+        user = await storage.getUser(oauthUserIdForOrder);
+        userIdToUse = oauthUserIdForOrder;
       }
 
-      // Check for regular user authentication
-      if (!req.isAuthenticated || !req.isAuthenticated()) {
+      // If not authenticated at all, return 401
+      if (!user) {
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      const userId = req.user.claims.sub;
+      // If user has admin role, they can access any order
+      if (user.role === "admin") {
+        return res.json(order);
+      }
 
-      // Check if user can access this order
-      if (order.userId !== userId) {
+      // Regular users can only access their own orders
+      if (order.userId !== userIdToUse) {
         return res.status(403).json({ message: "Access denied" });
       }
 
@@ -2914,50 +4812,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/orders/:id/status", async (req: any, res) => {
+  app.put("/api/orders/:id/status", requireAdminAuth, async (req: any, res) => {
     try {
-      // Use exact same authentication pattern as GET /api/orders
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
+      const id = parseInt(req.params.id);
+      const { status, trackingNumber, shippingCarrier, notes } = req.body;
 
-      if (adminId && isAdmin) {
-        const admin = await storage.getAdminById(adminId);
-        if (!admin || !admin.isActive) {
-          return res.status(401).json({ message: "Admin account inactive" });
-        }
+      const updatedOrder = await storage.updateOrderStatus(id, status, {
+        trackingNumber,
+        shippingCarrier,
+        notes
+      });
 
-        const id = parseInt(req.params.id);
-        const { status, trackingNumber, shippingCarrier, notes } = req.body;
-
-        const updatedOrder = await storage.updateOrderStatus(id, status, {
+      // Send status update email to customer
+      try {
+        await sendStatusUpdateEmail({
+          order: updatedOrder,
+          customerEmail: updatedOrder.customerEmail,
+          customerName: updatedOrder.customerName,
+          newStatus: status,
           trackingNumber,
           shippingCarrier,
           notes
         });
-
-        // Send status update email to customer
-        // try {
-        //   // Email already imported at top of file
-        //   await sendStatusUpdateEmail({
-        //     order: updatedOrder,
-        //     customerEmail: updatedOrder.customerEmail,
-        //     customerName: updatedOrder.customerName,
-        //     newStatus: status,
-        //     trackingNumber,
-        //     shippingCarrier,
-        //     notes
-        //   });
-        //   console.log(`Status update email sent for order #${id}, new status: ${status}`);
-        // } catch (emailError) {
-        //   console.error("Failed to send status update email:", emailError);
-        //   // Don't fail the status update if email fails
-        // }
-
-        return res.json(updatedOrder);
+        console.log(`Status update email sent for order #${id}, new status: ${status}`);
+      } catch (emailError) {
+        console.error("Failed to send status update email:", emailError);
+        // Don't fail the status update if email fails
       }
 
-      // If not admin, deny access
-      return res.status(401).json({ message: "Unauthorized" });
+      return res.json(updatedOrder);
     } catch (error) {
       console.error("Error updating order status:", error);
       res.status(500).json({ message: "Failed to update order status" });
@@ -2980,8 +4863,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         userId = sessionUserId;
         userEmail = sessionCustomerEmail;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
-        userEmail = req.user.email;
+        userId = getUserId(req);
+        userEmail = req.user?.email;
       }
 
       if (!userId && !userEmail) {
@@ -3049,6 +4932,69 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Cancel order - customer-facing route
+  app.post("/api/orders/:id/cancel", async (req: any, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      if (isNaN(id)) {
+        return res.status(400).json({ message: "Invalid order ID" });
+      }
+
+      // Determine who is requesting
+      const sessionUserId = (req.session as any).userId;
+      const isCustomerAuth = (req.session as any).isCustomerAuth;
+      const sessionCustomerEmail = (req.session as any).customerEmail;
+      const guestEmail = req.body.email as string | undefined;
+
+      const isAuthenticated = sessionUserId && isCustomerAuth;
+      const effectiveEmail = isAuthenticated ? sessionCustomerEmail : guestEmail;
+
+      if (!isAuthenticated && !effectiveEmail) {
+        return res.status(401).json({ message: "Authentication required" });
+      }
+
+      // Fetch the order
+      const order = await storage.getOrderById(id);
+      if (!order) {
+        return res.status(404).json({ message: "Order not found" });
+      }
+
+      // Verify ownership
+      const emailMatch = effectiveEmail && order.customerEmail?.toLowerCase() === effectiveEmail.toLowerCase();
+      const userIdMatch = sessionUserId && order.userId === sessionUserId;
+      if (!emailMatch && !userIdMatch) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      // Only allow cancellation for pending or confirmed orders
+      const cancelableStatuses = ["pending", "confirmed"];
+      if (!cancelableStatuses.includes(order.status ?? "")) {
+        return res.status(400).json({
+          message: `Order cannot be cancelled. Current status: ${order.status}. Only pending or confirmed orders can be cancelled.`
+        });
+      }
+
+      const updatedOrder = await storage.updateOrderStatus(id, "cancelled");
+
+      // Send cancellation email
+      try {
+        await sendOrderCancellationEmail({
+          order,
+          customerEmail: order.customerEmail,
+          customerName: order.customerName,
+          cancelledByCustomer: true,
+        });
+      } catch (emailError) {
+        console.error("Failed to send cancellation email:", emailError);
+      }
+
+      return res.json({ message: "Order cancelled successfully", order: updatedOrder });
+    } catch (error) {
+      console.error("Error cancelling order:", error);
+      res.status(500).json({ message: "Failed to cancel order" });
+    }
+  });
+
   // Contact routes
   app.post("/api/contact", async (req, res) => {
     try {
@@ -3064,20 +5010,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/contact", async (req: any, res) => {
+  app.get("/api/contact", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const messages = await storage.getContactMessages();
       res.json(messages);
     } catch (error) {
@@ -3086,20 +5020,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/contact/:id/status", async (req: any, res) => {
+  app.put("/api/contact/:id/status", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const id = parseInt(req.params.id);
       const { status } = req.body;
 
@@ -3112,6 +5034,43 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Error updating contact message status:", error);
       res.status(500).json({ message: "Failed to update message status" });
+    }
+  });
+
+  app.post("/api/contact/:id/reply", requireAdminAuth, async (req: any, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      if (isNaN(id)) return res.status(400).json({ message: "Invalid message id" });
+
+      const { replyMessage } = req.body;
+      if (!replyMessage || typeof replyMessage !== "string" || replyMessage.trim().length === 0) {
+        return res.status(400).json({ message: "Reply message is required" });
+      }
+      if (replyMessage.length > 5000) {
+        return res.status(400).json({ message: "Reply message too long (max 5000 characters)" });
+      }
+
+      const messages = await storage.getContactMessages();
+      const original = messages.find((m) => m.id === id);
+      if (!original) return res.status(404).json({ message: "Message not found" });
+
+      const sent = await sendContactReplyEmail({
+        to: original.email,
+        customerName: `${original.firstName} ${original.lastName}`,
+        originalSubject: original.subject,
+        originalMessage: original.message,
+        replyMessage: replyMessage.trim(),
+      });
+
+      if (!sent) {
+        return res.status(502).json({ message: "Failed to send email. Please check email service configuration." });
+      }
+
+      const updated = await storage.updateContactMessageStatus(id, "replied");
+      res.json({ message: "Reply sent successfully", contactMessage: updated });
+    } catch (error) {
+      console.error("Error sending contact reply:", error);
+      res.status(500).json({ message: "Failed to send reply" });
     }
   });
 
@@ -3151,7 +5110,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Legacy export route (keeping for backward compatibility)
   app.get('/api/books/export', isAuthenticated, async (req: any, res) => {
     try {
-      const userId = req.user.claims.sub;
+      const userId = getUserId(req);
+      if (!userId) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
       const user = await storage.getUser(userId);
       if (!user || user.role !== 'admin') {
         return res.status(403).json({ message: "Admin access required" });
@@ -3211,7 +5173,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "No file uploaded" });
       }
 
-      const userId = req.user.claims.sub;
+      const userId = getUserId(req);
+      if (!userId) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
       const user = await storage.getUser(userId);
       if (!user || user.role !== 'admin') {
         return res.status(403).json({ message: "Admin access required" });
@@ -3293,31 +5258,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // New admin route for book importing with automatic image fetching
-  app.post('/api/admin/import-books', upload.single('file'), async (req: any, res) => {
+  app.post('/api/admin/import-books', upload.single('file'), requireAdminAuth, async (req: any, res) => {
     try {
-      // Check admin authentication
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       if (!req.file) {
         return res.status(400).json({ message: "No file uploaded" });
       }
 
-      // Save the uploaded file temporarily
-      const tempFilePath = path.join(__dirname, '../temp', `import-${Date.now()}.xlsx`);
-      const tempDir = path.dirname(tempFilePath);
-      if (!fs.existsSync(tempDir)) {
-        fs.mkdirSync(tempDir, { recursive: true });
-      }
+      // Save the uploaded file temporarily, preserving the original extension
+      const originalExt = path.extname(req.file.originalname).toLowerCase() || '.xlsx';
+      const tempFilePath = path.join(os.tmpdir(), `import-${Date.now()}${originalExt}`);
       fs.writeFileSync(tempFilePath, req.file.buffer);
 
       // Process the file using BookImporter
@@ -3330,6 +5279,44 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Import error:", error);
       res.status(500).json({ message: "Failed to import books" });
+    }
+  });
+
+  // Admin route for ZIP bundle import (Excel + images)
+  const zipUpload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+      filename: (_req, _file, cb) => cb(null, `zip-import-${Date.now()}.zip`),
+    }),
+    limits: { fileSize: 100 * 1024 * 1024 }, // 100 MB
+    fileFilter: (_req, file, cb) => {
+      if (file.mimetype === 'application/zip' ||
+          file.mimetype === 'application/x-zip-compressed' ||
+          file.originalname.endsWith('.zip')) {
+        cb(null, true);
+      } else {
+        cb(new Error('Only .zip files are allowed'));
+      }
+    },
+  });
+
+  app.post('/api/admin/import-books-zip', zipUpload.single('file'), requireAdminAuth, async (req: any, res) => {
+    const zipPath = req.file?.path;
+    try {
+      if (!req.file || !zipPath) {
+        return res.status(400).json({ message: 'No ZIP file uploaded' });
+      }
+      const { ZipImporter } = await import('./zipImporter');
+      const result = await ZipImporter.importFromZip(zipPath);
+      res.json(result);
+    } catch (error) {
+      console.error('ZIP import error:', error);
+      res.status(500).json({ message: error instanceof Error ? error.message : 'Failed to import ZIP bundle' });
+    } finally {
+      // Clean up uploaded ZIP
+      if (zipPath) {
+        try { fs.unlinkSync(zipPath); } catch { /* ignore */ }
+      }
     }
   });
 
@@ -3528,28 +5515,50 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
 
       const format = req.query.format || 'xlsx';
-      const { books } = await storage.getBooks({ limit: 10000, offset: 0 });
+      const { books } = await storage.getBooks({ limit: 10000, offset: 0, includeHidden: true, includeOutOfStock: true });
 
-      // Prepare data for export
-      const exportData = books.map(book => ({
+      // Build subcategory id → name map
+      const allSubcategories = await storage.getSubCategories();
+      const subcategoryNameMap = new Map(allSubcategories.map(s => [s.id, s.name]));
+
+      // Prepare data for export — columns match the import template exactly
+      const exportData = books.map(book => {
+        const bookCats = (book as any).categories as { name: string }[] ?? [];
+        const primaryCatName = bookCats.length > 0 ? bookCats[0].name : '';
+        const allCatNames = bookCats.map((c: { name: string }) => c.name).join(', ');
+        const subcategoryName = book.subCategoryId ? (subcategoryNameMap.get(book.subCategoryId) ?? '') : '';
+        return ({
+        id: book.id,
         title: book.title,
         author: book.author,
         isbn: book.isbn || '',
-        categoryId: book.categoryId || '',
-        description: book.description || '',
+        price: book.price,
+        'cost price': book.costPrice || '',
+        category: primaryCatName,
+        categories: allCatNames,
+        subcategory: subcategoryName,
         condition: book.condition,
         binding: book.binding || 'No Binding',
-        price: book.price,
-        stock: book.stock,
-        imageUrl: book.imageUrl || '',
-        publishedYear: book.publishedYear || '',
+        description: book.description || '',
         publisher: book.publisher || '',
+        'published year': book.publishedYear || '',
         pages: book.pages || '',
         language: book.language || 'English',
+        edition: book.edition || '',
         weight: book.weight || '',
         dimensions: book.dimensions || '',
-        featured: book.featured
-      }));
+        stock: book.stock,
+        featured: book.featured ? 'yes' : 'no',
+        bestseller: book.bestseller ? 'yes' : 'no',
+        trending: book.trending ? 'yes' : 'no',
+        'new arrival': book.newArrival ? 'yes' : 'no',
+        'box set': book.boxSet ? 'yes' : 'no',
+        hidden: book.isHidden ? 'yes' : 'no',
+        'image url': book.imageUrl || '',
+        'image url 2': book.imageUrl2 || '',
+        'image url 3': book.imageUrl3 || '',
+      });
+      });
 
       if (format === 'csv') {
         const csv = stringify(exportData, { header: true });
@@ -3557,13 +5566,85 @@ export async function registerRoutes(app: Express): Promise<Server> {
         res.setHeader('Content-Disposition', 'attachment; filename="inventory.csv"');
         res.send(csv);
       } else {
-        // Excel format
-        const worksheet = XLSX.utils.json_to_sheet(exportData);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, 'Inventory');
+        // Excel format — styled with ExcelJS, identical layout to the import template
+        const wb = new ExcelJS.Workbook();
+        wb.creator = 'BookBazaar Admin';
 
-        const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+        const ws = wb.addWorksheet('Inventory', {
+          views: [{ state: 'frozen', ySplit: 2 }],
+        });
 
+        const exportCols = [
+          { key: 'id',             header: 'ID',            width: 10 },
+          { key: 'title',          header: 'Title',         width: 32 },
+          { key: 'author',         header: 'Author',        width: 28 },
+          { key: 'isbn',           header: 'ISBN',          width: 18 },
+          { key: 'price',          header: 'Price',         width: 12 },
+          { key: 'cost price',     header: 'Cost Price',    width: 14 },
+          { key: 'category',       header: 'Category',      width: 20 },
+          { key: 'categories',     header: 'Categories',    width: 30 },
+          { key: 'subcategory',    header: 'Subcategory',   width: 22 },
+          { key: 'condition',      header: 'Condition',     width: 18 },
+          { key: 'binding',        header: 'Binding',       width: 18 },
+          { key: 'description',    header: 'Description',   width: 50 },
+          { key: 'publisher',      header: 'Publisher',     width: 22 },
+          { key: 'published year', header: 'Published Year',width: 16 },
+          { key: 'pages',          header: 'Pages',         width: 10 },
+          { key: 'language',       header: 'Language',      width: 14 },
+          { key: 'edition',        header: 'Edition',       width: 12 },
+          { key: 'weight',         header: 'Weight',        width: 12 },
+          { key: 'dimensions',     header: 'Dimensions',    width: 24 },
+          { key: 'stock',          header: 'Stock',         width: 10 },
+          { key: 'featured',       header: 'Featured',      width: 12 },
+          { key: 'bestseller',     header: 'Bestseller',    width: 13 },
+          { key: 'trending',       header: 'Trending',      width: 12 },
+          { key: 'new arrival',    header: 'New Arrival',   width: 13 },
+          { key: 'box set',        header: 'Box Set',       width: 11 },
+          { key: 'hidden',         header: 'Hidden',        width: 11 },
+          { key: 'image url',      header: 'Image URL',     width: 36 },
+          { key: 'image url 2',    header: 'Image URL 2',   width: 36 },
+          { key: 'image url 3',    header: 'Image URL 3',   width: 36 },
+        ];
+        ws.columns = exportCols;
+
+        // Row 1 — title banner
+        ws.insertRow(1, []);
+        const expTitleCell = ws.getCell('A1');
+        expTitleCell.value = `BookBazaar - Inventory Export  (${exportData.length} books)`;
+        expTitleCell.font = { name: 'Calibri', size: 15, bold: true, color: { argb: 'FFFFFFFF' } };
+        expTitleCell.alignment = { horizontal: 'left', vertical: 'middle' };
+        expTitleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
+        ws.mergeCells(1, 1, 1, exportCols.length);
+        ws.getRow(1).height = 32;
+
+        // Row 2 — column headers
+        const expHeaderRow = ws.getRow(2);
+        expHeaderRow.height = 24;
+        expHeaderRow.eachCell((cell: any) => {
+          cell.font  = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+          cell.fill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E6DA4' } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: false };
+          cell.border = {
+            bottom: { style: 'medium', color: { argb: 'FF1E3A5F' } },
+            right:  { style: 'thin',   color: { argb: 'FF5B9BD5' } },
+          };
+        });
+
+        // Data rows with alternating fill
+        exportData.forEach((row, i) => {
+          const r = ws.addRow(row);
+          r.height = 18;
+          const bgColor = i % 2 === 0 ? 'FFFFFFFF' : 'FFF7FBFF';
+          r.eachCell({ includeEmpty: true }, (cell: any, colNum: number) => {
+            if (colNum > exportCols.length) return;
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgColor } };
+            cell.font = { name: 'Calibri', size: 10 };
+            cell.alignment = { vertical: 'middle' };
+            cell.border = { right: { style: 'hair', color: { argb: 'FFD9E1F2' } }, bottom: { style: 'hair', color: { argb: 'FFD9E1F2' } } };
+          });
+        });
+
+        const buffer = await wb.xlsx.writeBuffer();
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         res.setHeader('Content-Disposition', 'attachment; filename="inventory.xlsx"');
         res.send(buffer);
@@ -3571,82 +5652,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Export error:", error);
       res.status(500).json({ message: "Failed to export books" });
-    }
-  });
-
-  app.get('/api/books/template', isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = req.user.claims.sub;
-      const user = await storage.getUser(userId);
-      if (!user || user.role !== 'admin') {
-        return res.status(403).json({ message: "Admin access required" });
-      }
-
-      const format = req.query.format || 'xlsx';
-
-      // Template data with example and empty rows
-      const templateData = [
-        {
-          title: 'Example Book Title',
-          author: 'Example Author',
-          isbn: '9781234567890',
-          categoryId: '1',
-          description: 'Example book description',
-          condition: 'New',
-          binding: 'Softcover',
-          price: '19.99',
-          stock: '10',
-          imageUrl: 'https://example.com/image.jpg',
-          publishedYear: '2023',
-          publisher: 'Example Publisher',
-          pages: '300',
-          language: 'English',
-          weight: '0.5kg',
-          dimensions: '15x23cm',
-          featured: 'false'
-        },
-        // Empty row for user to fill
-        {
-          title: '',
-          author: '',
-          isbn: '',
-          categoryId: '',
-          description: '',
-          condition: 'New',
-          binding: 'No Binding',
-          price: '',
-          stock: '',
-          imageUrl: '',
-          publishedYear: '',
-          publisher: '',
-          pages: '',
-          language: 'English',
-          weight: '',
-          dimensions: '',
-          featured: 'false'
-        }
-      ];
-
-      if (format === 'csv') {
-        const csv = stringify(templateData, { header: true });
-        res.setHeader('Content-Type', 'text/csv');
-        res.setHeader('Content-Disposition', 'attachment; filename="import_template.csv"');
-        res.send(csv);
-      } else {
-        // Excel format
-        const worksheet = XLSX.utils.json_to_sheet(templateData);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, 'Import Template');
-
-        const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
-
-        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', 'attachment; filename="import_template.xlsx"');
-        res.send(buffer);
-      }
-    } catch (error) {
-      console.error("Template download error:", error);
-      res.status(500).json({ message: "Failed to download template" });
     }
   });
 
@@ -3667,7 +5672,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // Also check by email for orders placed before authentication
         email = sessionCustomerEmail;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       } else {
         // Guest user - require email parameter
         email = req.query.email;
@@ -3732,7 +5737,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       }
 
       const returnRequest = await storage.createReturnRequest({
@@ -3746,6 +5751,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
         totalRefundAmount: totalRefundAmount.toString(),
         returnDeadline,
       });
+
+      // Send confirmation email to customer (and admin) immediately
+      sendReturnRequestEmail({
+        returnRequestNumber: returnRequest.returnRequestNumber,
+        orderId: returnRequest.orderId,
+        customerEmail: returnRequest.customerEmail,
+        customerName: returnRequest.customerName,
+        returnReason: returnRequest.returnReason,
+        returnDescription: returnRequest.returnDescription,
+        itemsToReturn: returnRequest.itemsToReturn as { bookId: number; quantity: number; reason?: string }[],
+        totalRefundAmount: returnRequest.totalRefundAmount,
+        returnDeadline: returnRequest.returnDeadline,
+        createdAt: returnRequest.createdAt,
+      }).catch((err) => console.error('Return request email failed:', err));
 
       res.json(returnRequest);
     } catch (error) {
@@ -3765,7 +5784,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (sessionUserId && isCustomerAuth) {
         userId = sessionUserId;
       } else if (req.isAuthenticated && req.isAuthenticated()) {
-        userId = req.user.claims.sub;
+        userId = getUserId(req);
       } else {
         return res.status(401).json({ message: "Authentication required" });
       }
@@ -3812,20 +5831,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Admin routes - Get all return requests
-  app.get("/api/admin/returns", async (req: any, res) => {
+  app.get("/api/admin/returns", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const status = req.query.status;
       const limit = parseInt(req.query.limit as string) || 50;
       const offset = parseInt(req.query.offset as string) || 0;
@@ -3839,20 +5846,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Admin route - Update return request status
-  app.put("/api/admin/returns/:id/status", async (req: any, res) => {
+  app.put("/api/admin/returns/:id/status", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { id } = req.params;
       const { status, adminNotes } = req.body;
 
@@ -3860,7 +5855,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "Status is required" });
       }
 
+      // Fetch full return request details before updating (for email)
+      const existingReturn = await storage.getReturnRequestById(parseInt(id));
+      if (!existingReturn) {
+        return res.status(404).json({ message: "Return request not found" });
+      }
+
       const returnRequest = await storage.updateReturnRequestStatus(parseInt(id), status, adminNotes);
+
+      // Send email notification to customer about the status change
+      try {
+        await sendReturnStatusUpdateEmail({
+          customerEmail: existingReturn.customerEmail,
+          customerName: existingReturn.customerName,
+          orderId: existingReturn.orderId,
+          returnRequestId: existingReturn.id,
+          returnRequestNumber: existingReturn.returnRequestNumber,
+          newStatus: status,
+          adminNotes: adminNotes || existingReturn.adminNotes || undefined,
+          totalRefundAmount: existingReturn.totalRefundAmount,
+        });
+      } catch (emailError) {
+        console.error("Failed to send return status update email:", emailError);
+        // Don't block the response if email fails
+      }
+
       res.json(returnRequest);
     } catch (error) {
       console.error("Error updating return request status:", error);
@@ -3869,20 +5888,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Admin route - Process refund
-  app.post("/api/admin/returns/:id/refund", async (req: any, res) => {
+  app.post("/api/admin/returns/:id/refund", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const { id } = req.params;
       const { refundMethod, refundReason } = req.body;
 
@@ -3909,7 +5916,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         refundAmount: returnRequest.totalRefundAmount,
         refundMethod,
         refundReason,
-        processedBy: adminId,
+        processedBy: req.adminUser?.id,
       });
 
       let refundResult = null;
@@ -3931,14 +5938,56 @@ export async function registerRoutes(app: Express): Promise<Server> {
           console.log(`PayPal refund processed successfully: ${refundTransactionId}`);
 
         } else if (refundMethod === "razorpay") {
-          // Process Razorpay refund
-          console.log(`Processing Razorpay refund of $${refundAmount} for order ${order.id}`);
+          // Process actual Razorpay refund via API
+          console.log(`Processing Razorpay refund of ₹/$ ${refundAmount} for order ${order.id}`);
 
-          // Create refund transaction ID
-          refundTransactionId = `RZP_REF_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-          refundStatus = "completed";
+          if (!order.paymentId) {
+            throw new Error("Original Razorpay payment ID not found on the order. Cannot auto-refund — use Bank Transfer instead.");
+          }
 
-          console.log(`Razorpay refund processed successfully: ${refundTransactionId}`);
+          const { razorpay } = await import('./razorpay');
+          // Razorpay amounts are in the smallest currency unit (paise / cents)
+          const amountInSmallestUnit = Math.round(refundAmount * 100);
+
+          const rzpRefund = await razorpay.payments.refund(order.paymentId, {
+            amount: amountInSmallestUnit,
+            speed: 'normal',
+            notes: {
+              reason: refundReason,
+              returnRequestId: id,
+            },
+          });
+
+          refundTransactionId = rzpRefund.id;
+          refundStatus = (rzpRefund as any).status === 'processed' ? 'completed' : 'pending';
+          console.log(`Razorpay refund initiated: ${refundTransactionId}, status: ${refundStatus}`);
+
+        } else if (refundMethod === "stripe") {
+          // Process actual Stripe refund via API
+          console.log(`Processing Stripe refund of $${refundAmount} for order ${order.id}`);
+
+          if (!order.paymentId) {
+            throw new Error("Original Stripe payment intent ID not found on the order. Cannot auto-refund — use Bank Transfer instead.");
+          }
+
+          const { getUncachableStripeClient } = await import('./stripeClient');
+          const stripe = await getUncachableStripeClient();
+          // Stripe amounts are in cents
+          const amountInCents = Math.round(refundAmount * 100);
+
+          const stripeRefund = await stripe.refunds.create({
+            payment_intent: order.paymentId,
+            amount: amountInCents,
+            reason: 'requested_by_customer',
+            metadata: {
+              returnRequestId: id.toString(),
+              reason: refundReason,
+            },
+          });
+
+          refundTransactionId = stripeRefund.id;
+          refundStatus = stripeRefund.status === 'succeeded' ? 'completed' : 'pending';
+          console.log(`Stripe refund initiated: ${refundTransactionId}, status: ${stripeRefund.status}`);
 
         } else if (refundMethod === "bank_transfer") {
           // Bank transfer refund (manual process)
@@ -4045,20 +6094,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Test SMTP configuration endpoint
-  app.post("/api/test-smtp", async (req: any, res) => {
+  app.post("/api/test-smtp", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const result = await testEmailConfiguration();
       if (result) {
         // Also test order confirmation email with admin copy
@@ -4140,6 +6177,41 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  app.get("/api/admin/gift-category-types", requireAdminAuth, async (req, res) => {
+    try {
+      const types = await storage.getDistinctGiftCategoryTypes();
+      res.json(types);
+    } catch (error) {
+      console.error("Error fetching gift category types:", error);
+      res.status(500).json({ message: "Failed to fetch gift category types" });
+    }
+  });
+
+  app.put("/api/admin/gift-category-types/rename", requireAdminAuth, async (req, res) => {
+    try {
+      const { oldType, newType } = req.body;
+      if (!oldType || !newType) {
+        return res.status(400).json({ message: "oldType and newType are required" });
+      }
+      const count = await storage.renameGiftCategoryType(oldType.trim(), newType.trim());
+      res.json({ message: `Renamed type in ${count} categories`, count });
+    } catch (error) {
+      console.error("Error renaming gift category type:", error);
+      res.status(500).json({ message: "Failed to rename type" });
+    }
+  });
+
+  app.delete("/api/admin/gift-category-types/:type", requireAdminAuth, async (req, res) => {
+    try {
+      const type = decodeURIComponent(req.params.type);
+      const count = await storage.deleteGiftCategoryType(type);
+      res.json({ message: `Deleted ${count} categories with type "${type}"`, count });
+    } catch (error) {
+      console.error("Error deleting gift category type:", error);
+      res.status(500).json({ message: "Failed to delete type" });
+    }
+  });
+
   app.post("/api/admin/gift-categories", requireAdminAuth, async (req, res) => {
     try {
       const categoryData = insertGiftCategorySchema.parse(req.body);
@@ -4192,59 +6264,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Public Gift Items API Route (for homepage)
-  app.get("/api/gift-items", async (req, res) => {
-    try {
-      const categoryId = req.query.categoryId ? parseInt(req.query.categoryId as string) : undefined;
-      const giftItems = await storage.getGiftItems(categoryId);
-      // Only return active items for public use
-      const activeItems = giftItems.filter(item => item.isActive);
-      res.json(activeItems);
-    } catch (error) {
-      console.error("Error fetching gift items:", error);
-      res.status(500).json({ message: "Failed to fetch gift items" });
-    }
-  });
-
-  app.post("/api/admin/gift-items", requireAdminAuth, async (req, res) => {
-    try {
-      const giftItemData = insertGiftItemSchema.parse(req.body);
-      const giftItem = await storage.createGiftItem(giftItemData);
-      res.json(giftItem);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: "Invalid data", errors: error.errors });
-      }
-      console.error("Error creating gift item:", error);
-      res.status(500).json({ message: "Failed to create gift item" });
-    }
-  });
-
-  app.put("/api/admin/gift-items/:id", requireAdminAuth, async (req, res) => {
-    try {
-      const id = parseInt(req.params.id);
-      const giftItemData = insertGiftItemSchema.partial().parse(req.body);
-      const giftItem = await storage.updateGiftItem(id, giftItemData);
-      res.json(giftItem);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: "Invalid data", errors: error.errors });
-      }
-      console.error("Error updating gift item:", error);
-      res.status(500).json({ message: "Failed to update gift item" });
-    }
-  });
-
-  app.delete("/api/admin/gift-items/:id", requireAdminAuth, async (req, res) => {
-    try {
-      const id = parseInt(req.params.id);
-      await storage.deleteGiftItem(id);
-      res.json({ message: "Gift item deleted successfully" });
-    } catch (error) {
-      console.error("Error deleting gift item:", error);
-      res.status(500).json({ message: "Failed to delete gift item" });
-    }
-  });
+  // DEPRECATED: Gift Items API Routes - removed, using gift categories directly
+  // app.get("/api/gift-items", async (req, res) => { ... });
+  // app.post("/api/admin/gift-items", requireAdminAuth, async (req, res) => { ... });
+  // app.put("/api/admin/gift-items/:id", requireAdminAuth, async (req, res) => { ... });
+  // app.delete("/api/admin/gift-items/:id", requireAdminAuth, async (req, res) => { ... });
 
   // Coupon Management Routes
 
@@ -4277,18 +6301,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Create new coupon (Admin only)
   app.post("/api/admin/coupons", requireAdminAuth, async (req: any, res) => {
     try {
-      const adminId = (req.session as any)?.adminId;
-      if (!adminId) {
+      const adminUser = req.adminUser;
+      if (!adminUser) {
         return res.status(401).json({ message: "Admin authentication required" });
       }
 
       console.log('Coupon creation request body:', req.body);
-      console.log('Admin ID:', adminId);
+      console.log('Admin ID:', adminUser.id);
 
       // Convert date strings to Date objects
       const requestData = {
         ...req.body,
-        createdBy: adminId,
+        createdBy: adminUser.id,
         startDate: req.body.startDate ? new Date(req.body.startDate) : undefined,
         endDate: req.body.endDate ? new Date(req.body.endDate) : undefined
       };
@@ -4344,10 +6368,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Delete coupon (Admin only)
-  app.delete("/api/admin/coupons/:id", requireAdminAuth, async (req, res) => {
+  app.delete("/api/admin/coupons/:id", requireAdminAuth, async (req: any, res) => {
     try {
       const id = parseInt(req.params.id);
-      await storage.deleteCoupon(id);
+      const adminUser = req.adminUser;
+      const ipAddress = req.ip || req.connection?.remoteAddress;
+
+      await storage.deleteCoupon(id, adminUser.id, ipAddress);
       res.json({ message: "Coupon deleted successfully" });
     } catch (error) {
       console.error("Error deleting coupon:", error);
@@ -4364,6 +6391,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Error fetching coupon usage:", error);
       res.status(500).json({ message: "Failed to fetch coupon usage" });
+    }
+  });
+
+  // Public coupon info (no order amount required — used for catalog filtering)
+  app.get("/api/coupons/info/:code", async (req, res) => {
+    try {
+      const code = req.params.code?.trim().toUpperCase();
+      if (!code) return res.status(400).json({ message: "Coupon code is required" });
+      const coupon = await storage.getCouponByCode(code);
+      if (!coupon || !coupon.isActive) return res.status(404).json({ message: "Coupon not found" });
+      const now = new Date();
+      if (new Date(coupon.endDate) < now) return res.status(400).json({ message: "Coupon expired" });
+      res.json({
+        code: coupon.code,
+        description: coupon.description,
+        discountType: coupon.discountType,
+        discountValue: coupon.discountValue,
+        minimumOrderAmount: coupon.minimumOrderAmount ? parseFloat(coupon.minimumOrderAmount) : 0,
+        maximumDiscountAmount: coupon.maximumDiscountAmount ? parseFloat(coupon.maximumDiscountAmount) : null,
+      });
+    } catch (error) {
+      console.error("Error fetching coupon info:", error);
+      res.status(500).json({ message: "Failed to fetch coupon info" });
     }
   });
 
@@ -4470,29 +6520,91 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const requestData = insertBookRequestSchema.parse(req.body);
       const bookRequest = await storage.createBookRequest(requestData);
 
-      // Send notification email to admin (optional)
+      // Send notification email to admin
       try {
         await sendEmail({
-          to: "admin@a2zbookshop.com", // Admin email
-          subject: "New Book Request Received",
+          to: "admin@a2zbookshop.com",
+          subject: `New Book Request Received - ${bookRequest.bookTitle}`,
           html: `
-            <h2>New Book Request</h2>
-            <p><strong>Customer:</strong> ${bookRequest.customerName}</p>
-            <p><strong>Email:</strong> ${bookRequest.customerEmail}</p>
-            <p><strong>Phone:</strong> ${bookRequest.customerPhone || 'Not provided'}</p>
-            <p><strong>Book Title:</strong> ${bookRequest.bookTitle}</p>
-            <p><strong>Author:</strong> ${bookRequest.author || 'Not provided'}</p>
-            <p><strong>ISBN:</strong> ${bookRequest.isbn || 'Not provided'}</p>
-            <p><strong>Expected Price:</strong> $${bookRequest.expectedPrice || 'Not specified'}</p>
-            <p><strong>Quantity:</strong> ${bookRequest.quantity}</p>
-            <p><strong>Additional Notes:</strong> ${bookRequest.notes || 'None'}</p>
-            <p><strong>Request ID:</strong> #${bookRequest.id}</p>
-            <p><strong>Date:</strong> ${new Date(bookRequest.createdAt!).toLocaleString()}</p>
+            <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
+              <h2 style="color:#0891b2;">New Book Request</h2>
+              <table style="width:100%;border-collapse:collapse;">
+                <tr><td style="padding:6px 0;"><strong>Customer:</strong></td><td>${bookRequest.customerName}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Email:</strong></td><td>${bookRequest.customerEmail}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Phone:</strong></td><td>${bookRequest.customerPhone || 'Not provided'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Book Title:</strong></td><td>${bookRequest.bookTitle}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Author:</strong></td><td>${bookRequest.author || 'Not provided'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>ISBN:</strong></td><td>${bookRequest.isbn || 'Not provided'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Binding:</strong></td><td>${bookRequest.binding || 'Not specified'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Expected Price:</strong></td><td>$${bookRequest.expectedPrice || 'Not specified'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Quantity:</strong></td><td>${bookRequest.quantity}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Additional Notes:</strong></td><td>${bookRequest.notes || 'None'}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Request ID:</strong></td><td>#${bookRequest.id}</td></tr>
+                <tr><td style="padding:6px 0;"><strong>Date:</strong></td><td>${new Date(bookRequest.createdAt!).toLocaleString()}</td></tr>
+              </table>
+            </div>
           `
         });
       } catch (emailError) {
-        console.error("Failed to send book request notification email:", emailError);
-        // Don't fail the request if email fails
+        console.error("Failed to send book request admin notification email:", emailError);
+      }
+
+      // Send confirmation email to the customer
+      try {
+        await sendEmail({
+          to: bookRequest.customerEmail,
+          subject: `Book Request Received - ${bookRequest.bookTitle} | A2Z BOOKSHOP`,
+          html: `
+            <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;">
+              <!-- Header -->
+              <div style="background:linear-gradient(135deg,#0891b2,#3b82f6);padding:32px 24px;text-align:center;border-radius:8px 8px 0 0;">
+                <h1 style="color:#ffffff;margin:0;font-size:24px;">A2Z BOOKSHOP</h1>
+                <p style="color:#e0f7fa;margin:8px 0 0;">Book Request Confirmation</p>
+              </div>
+
+              <!-- Body -->
+              <div style="padding:32px 24px;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 8px 8px;">
+                <p style="color:#374151;font-size:16px;">Dear <strong>${bookRequest.customerName}</strong>,</p>
+                <p style="color:#6b7280;">Thank you for submitting your book request. We have received it and our team will start searching our supplier network right away.</p>
+
+                <!-- Request Summary Box -->
+                <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:20px;margin:24px 0;">
+                  <h3 style="color:#0369a1;margin:0 0 12px;font-size:15px;">Your Request Summary</h3>
+                  <table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">
+                    <tr><td style="padding:5px 0;color:#6b7280;width:40%;">Request ID</td><td><strong>#${bookRequest.id}</strong></td></tr>
+                    <tr><td style="padding:5px 0;color:#6b7280;">Book Title</td><td><strong>${bookRequest.bookTitle}</strong></td></tr>
+                    ${bookRequest.author ? `<tr><td style="padding:5px 0;color:#6b7280;">Author</td><td>${bookRequest.author}</td></tr>` : ''}
+                    ${bookRequest.isbn ? `<tr><td style="padding:5px 0;color:#6b7280;">ISBN</td><td>${bookRequest.isbn}</td></tr>` : ''}
+                    ${bookRequest.binding ? `<tr><td style="padding:5px 0;color:#6b7280;">Binding</td><td style="text-transform:capitalize;">${bookRequest.binding.replace('_', ' ')}</td></tr>` : ''}
+                    <tr><td style="padding:5px 0;color:#6b7280;">Quantity</td><td>${bookRequest.quantity}</td></tr>
+                    ${bookRequest.expectedPrice ? `<tr><td style="padding:5px 0;color:#6b7280;">Expected Price</td><td>$${bookRequest.expectedPrice}</td></tr>` : ''}
+                    <tr><td style="padding:5px 0;color:#6b7280;">Date Submitted</td><td>${new Date(bookRequest.createdAt!).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}</td></tr>
+                  </table>
+                </div>
+
+                <!-- What's Next -->
+                <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:20px;margin:24px 0;">
+                  <h3 style="color:#15803d;margin:0 0 12px;font-size:15px;">What Happens Next?</h3>
+                  <ul style="color:#166534;font-size:14px;margin:0;padding-left:20px;line-height:1.8;">
+                    <li>Our team will search our supplier network for your book</li>
+                    <li>You'll receive an email update within <strong>1-3 business days</strong></li>
+                    <li>Once found, we'll notify you with pricing and availability</li>
+                    <li>No payment is required until you decide to purchase</li>
+                  </ul>
+                </div>
+                <p style="color:#374151;">Thank you for choosing A2Z BOOKSHOP!</p>
+              </div>
+
+              <!-- Footer -->
+              <div style="text-align:center;padding:16px;color:#9ca3af;font-size:12px;">
+                <p style="margin:0;">© ${new Date().getFullYear()} A2Z BOOKSHOP. All rights reserved.</p>
+                <p style="margin:4px 0 0;"><a href="https://a2zbookshop.com" style="color:#0891b2;">a2zbookshop.com</a></p>
+              </div>
+            </div>
+          `
+        });
+      } catch (emailError) {
+        console.error("Failed to send book request confirmation email to customer:", emailError);
       }
 
       res.json(bookRequest);
@@ -4505,21 +6617,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/book-requests", async (req: any, res) => {
+  app.get("/api/book-requests", requireAdminAuth, async (req: any, res) => {
     try {
-      // Admin authentication required
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const options: any = {};
       if (req.query.status) options.status = req.query.status as string;
       if (req.query.limit) options.limit = parseInt(req.query.limit as string);
@@ -4533,21 +6632,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/book-requests/:id", async (req: any, res) => {
+  app.get("/api/book-requests/:id", requireAdminAuth, async (req: any, res) => {
     try {
-      // Admin authentication required
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const id = parseInt(req.params.id);
       const bookRequest = await storage.getBookRequestById(id);
 
@@ -4562,21 +6648,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/book-requests/:id", async (req: any, res) => {
+  app.put("/api/book-requests/:id", requireAdminAuth, async (req: any, res) => {
     try {
-      // Admin authentication required
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const id = parseInt(req.params.id);
       const { status, adminNotes } = req.body;
 
@@ -4584,7 +6657,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (status) updates.status = status;
       if (adminNotes !== undefined) updates.adminNotes = adminNotes;
       if (status && !updates.processedBy) {
-        updates.processedBy = adminId;
+        updates.processedBy = req.adminUser.id;
         updates.processedAt = new Date();
       }
 
@@ -4626,21 +6699,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/book-requests/:id", async (req: any, res) => {
+  app.delete("/api/book-requests/:id", requireAdminAuth, async (req: any, res) => {
     try {
-      // Admin authentication required
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin authentication required" });
-      }
-
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       const id = parseInt(req.params.id);
       await storage.deleteBookRequest(id);
 
@@ -4652,19 +6712,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Insert banner API
-  app.post("/api/banners", async (req: any, res) => {
+  app.post("/api/banners", requireAdminAuth, async (req: any, res) => {
     try {
-      // Admin check
-      const adminId = (req.session as any).adminId;
-      const isAdmin = (req.session as any).isAdmin;
-      if (!adminId || !isAdmin) {
-        return res.status(401).json({ message: "Admin login required" });
-      }
-      const admin = await storage.getAdminById(adminId);
-      if (!admin || !admin.isActive) {
-        return res.status(401).json({ message: "Admin account inactive" });
-      }
-
       if (!Array.isArray(req.body.image_urls) || req.body.image_urls.length === 0) {
         return res.status(400).json({ message: "image_urls must be a non-empty array" });
       }
@@ -4702,6 +6751,271 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Error fetching banners:", error);
       res.status(500).json({ message: "Failed to fetch banners" });
+    }
+  });
+
+  // Audit Log Routes (Admin only)
+
+  // Get recent deletions
+  app.get("/api/admin/audit/deletions", requireAdminAuth, async (req: any, res) => {
+    try {
+      const days = parseInt(req.query.days || "30");
+      const { getRecentDeletions } = await import("./auditLog");
+      const deletions = await getRecentDeletions(days);
+
+      // Parse JSON data for easier consumption
+      const parsedDeletions = deletions.map((log: any) => ({
+        ...log,
+        oldData: log.oldData ? JSON.parse(log.oldData) : null,
+        newData: log.newData ? JSON.parse(log.newData) : null,
+      }));
+
+      res.json(parsedDeletions);
+    } catch (error) {
+      console.error("Error fetching deletion audit logs:", error);
+      res.status(500).json({ message: "Failed to fetch deletion logs" });
+    }
+  });
+
+  // Get audit logs for a specific record
+  app.get("/api/admin/audit/:tableName/:recordId", requireAdminAuth, async (req: any, res) => {
+    try {
+      const { tableName, recordId } = req.params;
+      const { getAuditLogsForRecord } = await import("./auditLog");
+      const logs = await getAuditLogsForRecord(tableName, recordId);
+
+      // Parse JSON data
+      const parsedLogs = logs.map((log: any) => ({
+        ...log,
+        oldData: log.oldData ? JSON.parse(log.oldData) : null,
+        newData: log.newData ? JSON.parse(log.newData) : null,
+      }));
+
+      res.json(parsedLogs);
+    } catch (error) {
+      console.error("Error fetching audit logs for record:", error);
+      res.status(500).json({ message: "Failed to fetch audit logs" });
+    }
+  });
+
+  // Search audit logs with filters
+  app.get("/api/admin/audit/search", requireAdminAuth, async (req: any, res) => {
+    try {
+      const filters: any = {};
+
+      if (req.query.tableName) filters.tableName = req.query.tableName;
+      if (req.query.action) filters.action = req.query.action;
+      if (req.query.adminId) filters.adminId = parseInt(req.query.adminId);
+      if (req.query.userId) filters.userId = req.query.userId;
+      if (req.query.startDate) filters.startDate = new Date(req.query.startDate);
+      if (req.query.endDate) filters.endDate = new Date(req.query.endDate);
+      if (req.query.limit) filters.limit = parseInt(req.query.limit);
+
+      const { searchAuditLogs } = await import("./auditLog");
+      const logs = await searchAuditLogs(filters);
+
+      // Parse JSON data
+      const parsedLogs = logs.map((log: any) => ({
+        ...log,
+        oldData: log.oldData ? JSON.parse(log.oldData) : null,
+        newData: log.newData ? JSON.parse(log.newData) : null,
+      }));
+
+      res.json(parsedLogs);
+    } catch (error) {
+      console.error("Error searching audit logs:", error);
+      res.status(500).json({ message: "Failed to search audit logs" });
+    }
+  });
+
+  // Get audit logs by admin
+  app.get("/api/admin/audit/by-admin/:adminId", requireAdminAuth, async (req: any, res) => {
+    try {
+      const adminId = parseInt(req.params.adminId);
+      const limit = parseInt(req.query.limit || "100");
+
+      const { getAuditLogsByAdmin } = await import("./auditLog");
+      const logs = await getAuditLogsByAdmin(adminId, limit);
+
+      // Parse JSON data
+      const parsedLogs = logs.map((log: any) => ({
+        ...log,
+        oldData: log.oldData ? JSON.parse(log.oldData) : null,
+        newData: log.newData ? JSON.parse(log.newData) : null,
+      }));
+
+      res.json(parsedLogs);
+    } catch (error) {
+      console.error("Error fetching admin audit logs:", error);
+      res.status(500).json({ message: "Failed to fetch admin audit logs" });
+    }
+  });
+
+  // Restore a deleted record from audit log
+  app.post("/api/admin/audit/restore/:auditLogId", requireAdminAuth, async (req: any, res) => {
+    try {
+      const auditLogId = parseInt(req.params.auditLogId);
+      const adminUser = req.adminUser;
+      const ipAddress = req.ip || req.connection?.remoteAddress;
+
+      if (!adminUser) {
+        return res.status(401).json({ message: "Admin authentication required" });
+      }
+
+      const { restoreFromAudit } = await import("./auditLog");
+      const result = await restoreFromAudit(auditLogId, adminUser.id, ipAddress);
+
+      if (result.success) {
+        res.json({
+          message: result.message,
+          restoredId: result.restoredId,
+        });
+      } else {
+        res.status(400).json({ message: result.message });
+      }
+    } catch (error) {
+      console.error("Error restoring from audit log:", error);
+      res.status(500).json({
+        message: error instanceof Error ? error.message : "Failed to restore record"
+      });
+    }
+  });
+
+  // Security Events Routes (Admin only)
+  app.get("/api/admin/security-events", requireAdminAuth, async (req: any, res) => {
+    try {
+      const limit = parseInt(req.query.limit as string) || 100;
+      const offset = parseInt(req.query.offset as string) || 0;
+      const eventType = req.query.eventType as string;
+      const ip = req.query.ip as string;
+
+      const { db } = await import("./db");
+      const { securityEvents } = await import("@shared/schema");
+      const { desc, and, eq, sql } = await import("drizzle-orm");
+
+      const conditions = [];
+      if (eventType) conditions.push(eq(securityEvents.eventType, eventType));
+      if (ip) conditions.push(eq(securityEvents.ip, ip));
+
+      const events = await db
+        .select()
+        .from(securityEvents)
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(securityEvents.createdAt))
+        .limit(limit)
+        .offset(offset);
+
+      const total = await db.select({ count: sql<number>`count(*)` }).from(securityEvents);
+
+      res.json({
+        events,
+        total: total[0]?.count || 0,
+        limit,
+        offset,
+      });
+    } catch (error) {
+      console.error("Error fetching security events:", error);
+      res.status(500).json({ message: "Failed to fetch security events" });
+    }
+  });
+
+  // Get security event statistics
+  app.get("/api/admin/security-stats", requireAdminAuth, async (req: any, res) => {
+    try {
+      const { db } = await import("./db");
+      const { securityEvents } = await import("@shared/schema");
+      const { sql } = await import("drizzle-orm");
+
+      // Get counts by event type
+      const eventTypeCounts = await db
+        .select({
+          eventType: securityEvents.eventType,
+          count: sql<number>`count(*)`,
+        })
+        .from(securityEvents)
+        .groupBy(securityEvents.eventType);
+
+      // Get top attacking IPs
+      const topIPs = await db
+        .select({
+          ip: securityEvents.ip,
+          count: sql<number>`count(*)`,
+        })
+        .from(securityEvents)
+        .groupBy(securityEvents.ip)
+        .orderBy(sql`count(*) DESC`)
+        .limit(10);
+
+      // Get events from last 24 hours
+      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const recentEvents = await db
+        .select({ count: sql<number>`count(*)` })
+        .from(securityEvents)
+        .where(sql`created_at > ${oneDayAgo}`);
+
+      // Get count of UNIQUE blocked IPs
+      const uniqueBlockedIPs = await db
+        .select({ count: sql<number>`count(distinct ip)` })
+        .from(securityEvents)
+        .where(sql`event_type IN ('BLOCKED_IP', 'AUTO_BLOCKED')`);
+
+      res.json({
+        eventTypeCounts,
+        topIPs,
+        last24Hours: recentEvents[0]?.count || 0,
+        uniqueBlockedIPs: uniqueBlockedIPs[0]?.count || 0,
+      });
+    } catch (error) {
+      console.error("Error fetching security stats:", error);
+      res.status(500).json({ message: "Failed to fetch security statistics" });
+    }
+  });
+
+  // Block an IP address
+  app.post("/api/admin/security/block-ip", requireAdminAuth, async (req: any, res) => {
+    try {
+      const { ip } = req.body;
+
+      if (!ip) {
+        return res.status(400).json({ message: "IP address is required" });
+      }
+
+      const { blockIP } = await import("./securityMiddleware");
+      blockIP(ip);
+
+      // Log this action
+      const { db } = await import("./db");
+      const { securityEvents } = await import("@shared/schema");
+      await db.insert(securityEvents).values({
+        ip,
+        path: '',
+        userAgent: 'Admin manual block',
+        eventType: 'BLOCKED_IP',
+      });
+
+      res.json({ message: `IP ${ip} has been blocked` });
+    } catch (error) {
+      console.error("Error blocking IP:", error);
+      res.status(500).json({ message: "Failed to block IP" });
+    }
+  });
+
+  // Unblock an IP address
+  app.post("/api/admin/security/unblock-ip", requireAdminAuth, async (req: any, res) => {
+    try {
+      const { ip } = req.body;
+
+      if (!ip) {
+        return res.status(400).json({ message: "IP address is required" });
+      }
+
+      const { unblockIP } = await import("./securityMiddleware");
+      unblockIP(ip);
+
+      res.json({ message: `IP ${ip} has been unblocked` });
+    } catch (error) {
+      console.error("Error unblocking IP:", error);
+      res.status(500).json({ message: "Failed to unblock IP" });
     }
   });
 

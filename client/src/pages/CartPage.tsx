@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Link } from "wouter";
-import { Minus, Plus, Trash2, ShoppingBag, Gift, Sparkles, Truck, Delete, Trash } from "lucide-react";
+import { Minus, Plus, Trash2, ShoppingBag, Gift, Sparkles, Truck, Delete, Trash, Pen } from "lucide-react";
 import Breadcrumb from "@/components/Breadcrumb";
 import SEO from "@/components/SEO";
 import { Button } from "@/components/ui/button";
@@ -13,11 +13,13 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useGlobalContext } from "@/contexts/GlobalContext";
+import { generateBookSlug } from "@/lib/slugUtils";
 import { useToast } from "@/hooks/use-toast";
 import { useCurrency } from "@/hooks/useCurrency";
 import { useShipping } from "@/hooks/useShipping";
 import { calculateDeliveryDate } from "@/lib/deliveryUtils";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, useQuery } from "@tanstack/react-query";
+import SmallBannerStrip from "@/components/SmallBannerStrip";
 
 
 // Image helper function
@@ -39,12 +41,16 @@ const getImageSrc = (imageUrl: string | null | undefined): string => {
 function ItemPrice({ bookPrice, quantity }: { bookPrice: number; quantity: number }) {
   const { formatAmount, convertPrice } = useCurrency();
   const [convertedPrice, setConvertedPrice] = useState<number>(bookPrice * quantity);
+  const versionRef = useRef(0);
 
   const convertItemPrice = React.useCallback(async () => {
+    const version = ++versionRef.current;
     try {
       const converted = await convertPrice(bookPrice * quantity);
+      if (version !== versionRef.current) return;
       setConvertedPrice(converted?.convertedAmount || (bookPrice * quantity));
     } catch (error) {
+      if (version !== versionRef.current) return;
       console.error('Error converting item price:', error);
       setConvertedPrice(bookPrice * quantity);
     }
@@ -80,6 +86,8 @@ export default function CartPage() {
   const { userCurrency, convertPrice, formatAmount, exchangeRates } = useCurrency();
   const { shippingCost, shippingRate, isLoading: isShippingLoading } = useShipping();
   const [giftItem, setGiftItem] = useState<any>(null);
+  const { data: giftFeatureData } = useQuery<{ enabled: boolean }>({ queryKey: ["/api/gift-feature-status"] });
+  const giftFeatureEnabled = giftFeatureData?.enabled ?? true;
   const [isUpdating, setIsUpdating] = useState<number | null>(null);
   const [removingItemId, setRemovingItemId] = useState<number | null>(null);
   const [localQuantities, setLocalQuantities] = useState<Record<number, number>>({});
@@ -141,13 +149,20 @@ export default function CartPage() {
     total: cartTotal
   });
 
+  // Version ref to prevent stale async conversions from overwriting current values
+  const conversionVersionRef = useRef(0);
+
   // Convert amounts function
   const convertAmounts = React.useCallback(async () => {
+    const version = ++conversionVersionRef.current;
     try {
       const convertedSubtotal = await convertPrice(cartSubtotal);
       const convertedShipping = await convertPrice(cartShipping);
       const convertedTax = await convertPrice(cartTax);
       const convertedTotal = await convertPrice(cartTotal);
+
+      // Only apply if this is still the latest conversion request
+      if (version !== conversionVersionRef.current) return;
 
       setConvertedAmounts({
         subtotal: convertedSubtotal?.convertedAmount || cartSubtotal,
@@ -156,6 +171,8 @@ export default function CartPage() {
         total: convertedTotal?.convertedAmount || cartTotal
       });
     } catch (error) {
+      // Only apply fallback if this is still the latest conversion request
+      if (version !== conversionVersionRef.current) return;
       setConvertedAmounts({
         subtotal: cartSubtotal,
         shipping: cartShipping,
@@ -181,7 +198,7 @@ export default function CartPage() {
     if (exchangeRates && userCurrency !== 'USD') {
       convertAmounts();
     } else {
-      // For USD or when no exchange rates, use original amounts
+      // For USD or when no exchange rates, use original amounts directly
       setConvertedAmounts({
         subtotal: cartSubtotal,
         shipping: cartShipping,
@@ -189,7 +206,7 @@ export default function CartPage() {
         total: cartTotal
       });
     }
-  }, [convertAmounts, exchangeRates, userCurrency]);
+  }, [convertAmounts, exchangeRates, userCurrency, cartSubtotal, cartShipping, cartTax, cartTotal]);
 
   // Debounced update function - waits 800ms after user stops changing quantity
   const debouncedUpdateQuantity = React.useCallback((itemId: number, newQuantity: number) => {
@@ -381,8 +398,114 @@ export default function CartPage() {
   if (isLoading) {
     return (
       <>
-        <div className="container mx-auto px-4 py-8">
-          <div className="text-center">Loading cart...</div>
+        <div className="container mx-auto px-4">
+          {/* Breadcrumb skeleton */}
+          <div className="animate-pulse py-3 mb-2">
+            <div className="h-3 bg-gray-200 rounded w-32"></div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 animate-pulse">
+            {/* ── LEFT: Cart Items ── */}
+            <div className="lg:col-span-2 space-y-4">
+              {/* Title */}
+              <div className="h-8 bg-gray-200 rounded w-48 mb-4"></div>
+
+              {/* Item cards — mirror Card p-2 sm:p-4 rounded-xl */}
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="p-2 sm:p-4 rounded-xl border border-gray-100 bg-white shadow-sm">
+                  <div className="flex items-center gap-4">
+                    {/* Book cover: w-16 h-20 sm:w-20 sm:h-24 */}
+                    <div className="w-16 h-20 sm:w-20 sm:h-24 bg-gray-200 rounded flex-shrink-0"></div>
+
+                    <div className="flex-1 min-w-0">
+                      {/* Title row + trash button */}
+                      <div className="flex items-start justify-between gap-2 mb-2">
+                        <div className="flex-1 space-y-2">
+                          <div className="h-5 bg-gray-200 rounded w-3/4"></div>
+                          <div className="h-3 bg-gray-200 rounded w-1/3"></div>
+                        </div>
+                        {/* Ghost trash button */}
+                        <div className="h-8 w-8 bg-gray-200 rounded flex-shrink-0"></div>
+                      </div>
+
+                      {/* Quantity controls + price row */}
+                      <div className="flex justify-between items-center mt-2">
+                        {/* Qty: [−] [input] [+] */}
+                        <div className="flex items-center gap-1">
+                          <div className="h-7 w-7 sm:h-8 sm:w-8 bg-gray-200 rounded"></div>
+                          <div className="h-7 w-12 bg-gray-200 rounded"></div>
+                          <div className="h-7 w-7 sm:h-8 sm:w-8 bg-gray-200 rounded"></div>
+                        </div>
+                        {/* Price */}
+                        <div className="h-7 bg-gray-200 rounded w-20"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* ── RIGHT: Order Summary ── */}
+            <div className="lg:col-span-1">
+              {/* sticky top-4 rounded-xl shadow-lg border-2 */}
+              <div className="rounded-xl border-2 border-gray-100 shadow-lg overflow-hidden">
+                {/* Gradient header */}
+                <div className="h-14 bg-gray-200 rounded-t-xl"></div>
+
+                <div className="space-y-4 px-6 pb-6 pt-4">
+                  {/* Subtotal row */}
+                  <div className="flex justify-between">
+                    <div className="h-4 bg-gray-200 rounded w-20"></div>
+                    <div className="h-4 bg-gray-200 rounded w-16"></div>
+                  </div>
+                  {/* Shipping row */}
+                  <div className="flex justify-between">
+                    <div className="h-4 bg-gray-200 rounded w-20"></div>
+                    <div className="h-4 bg-gray-200 rounded w-16"></div>
+                  </div>
+                  {/* Tax row */}
+                  <div className="flex justify-between">
+                    <div className="h-4 bg-gray-200 rounded w-20"></div>
+                    <div className="h-4 bg-gray-200 rounded w-16"></div>
+                  </div>
+
+                  {/* Separator */}
+                  <div className="h-px bg-gray-200 my-4"></div>
+
+                  {/* Total row — p-3 bg-gray-50 rounded-lg */}
+                  <div className="flex justify-between items-center p-3 bg-gray-100 rounded-lg">
+                    <div className="h-6 bg-gray-200 rounded w-16"></div>
+                    <div className="h-8 bg-gray-200 rounded w-24"></div>
+                  </div>
+
+                  {/* Delivery date card */}
+                  <div className="p-4 bg-gray-100 rounded-lg border-2 border-gray-200 mt-4">
+                    <div className="flex items-start gap-3">
+                      <div className="w-8 h-8 bg-gray-300 rounded-full flex-shrink-0 mt-1"></div>
+                      <div className="flex-1 space-y-2">
+                        <div className="h-4 bg-gray-200 rounded w-32"></div>
+                        <div className="h-3 bg-gray-200 rounded w-48"></div>
+                        <div className="h-3 bg-gray-200 rounded w-24"></div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Checkout button */}
+                  <div className="h-12 bg-gray-200 rounded-full mt-2"></div>
+
+                  {/* Trust badges */}
+                  <div className="pt-4 border-t space-y-2">
+                    {[1, 2, 3].map((i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <div className="h-4 w-4 bg-gray-200 rounded-full flex-shrink-0"></div>
+                        <div className="h-3 bg-gray-200 rounded w-32"></div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </>
     );
@@ -419,13 +542,13 @@ export default function CartPage() {
       <SEO
         title="Shopping Cart"
         description="Review your cart and proceed to checkout. Buy books online at A2Z BOOKSHOP with secure payment and fast shipping."
-        keywords="shopping cart, book checkout, buy books, online bookstore"
         url="https://a2zbookshop.com/cart"
         type="website"
+        noindex
       />
       <div className="container mx-auto px-4">
+        <SmallBannerStrip pageName="cart" />
         <Breadcrumb items={[{ label: "Cart" }]} />
-
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
           {/* Cart Items */}
           <div className="lg:col-span-2 space-y-4">
@@ -443,7 +566,7 @@ export default function CartPage() {
                   <div className="flex items-center gap-4">
                     {!isGift && item.book?.id ? (
                       <div className="w-16 h-20 sm:w-20 sm:h-24 bg-gray-100 rounded overflow-hidden flex-shrink-0">
-                        <Link href={`/books/${item.book.id}`} className="block w-16 h-20 sm:w-20 sm:h-24 bg-gray-100 rounded overflow-hidden flex-shrink-0 cursor-pointer hover:opacity-80 transition-opacity">
+                        <Link href={`/books/${generateBookSlug(item.book.title, item.book.id)}`} className="block w-16 h-20 sm:w-20 sm:h-24 bg-gray-100 rounded overflow-hidden flex-shrink-0 cursor-pointer hover:opacity-80 transition-opacity">
                           <img
                             src={imageUrl?.startsWith('data:') ? imageUrl : getImageSrc(imageUrl)}
                             alt={title || 'Item'}
@@ -475,7 +598,7 @@ export default function CartPage() {
                         {/* LEFT CONTENT */}
                         <div className="min-w-0 flex-1">
                           {!isGift && item.book?.id ? (
-                            <Link href={`/books/${item.book.id}`}>
+                            <Link href={`/books/${generateBookSlug(item.book.title, item.book.id)}`}>
                               <h3
                                 className="line-clamp-1 font-semibold text-gray-900 cursor-pointer transition-colors
                                   hover:text-primary-aqua text-sm sm:text-base lg:text-lg mb-0.5 sm:mb-1 leading-snug"
@@ -526,6 +649,20 @@ export default function CartPage() {
                             >
                               FREE Gift
                             </span>
+                          )}
+                          {/* Engraving info for gift items */}
+                          {isGift && (item as any).engraving && (
+                            <div className="mt-1.5 flex items-start gap-1.5 bg-pink-50 border border-pink-200 rounded-md px-2 py-1.5 max-w-xs">
+                              <Pen className="h-3 w-3 text-pink-500 mt-0.5 flex-shrink-0" />
+                              <div className="min-w-0">
+                                <span className="text-[10px] sm:text-xs font-medium text-pink-600 block">Engraved</span>
+                                {(item as any).engravingMessage && (
+                                  <p className="text-[10px] sm:text-xs text-pink-700 italic font-serif truncate leading-tight">
+                                    "{(item as any).engravingMessage}"
+                                  </p>
+                                )}
+                              </div>
+                            </div>
                           )}
                         </div>
 
@@ -642,8 +779,8 @@ export default function CartPage() {
               </Card>
             )} */}
 
-            {/* Gift Reminder Banner - Show only if user has books but no gift selected */}
-            {!hasNonGiftBooks && cartItems.length > 0 && (
+            {/* Gift Reminder Banner - Show only if gift feature is enabled and user has books but no gift selected */}
+            {giftFeatureEnabled && !hasNonGiftBooks && cartItems.length > 0 && (
               <Card className="rounded-xl bg-gradient-to-r from-pink-50 via-purple-50 to-blue-50 border-2 border-purple-300 shadow-lg animate-in fade-in slide-in-from-bottom-4 duration-500">
                 <CardContent className="p-4 sm:p-6">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -657,7 +794,7 @@ export default function CartPage() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 sm:gap-2 mb-1">
                           <h3 className="text-sm sm:text-lg font-bold bg-gradient-to-r from-purple-600 to-pink-600 bg-clip-text text-transparent break-words">
-                            Don't forget your FREE gift! 🎁
+                            Don't forget your FREE gift!
                           </h3>
                           <Sparkles className="h-4 w-4 sm:h-5 sm:w-5 text-yellow-500 animate-pulse flex-shrink-0" />
                         </div>

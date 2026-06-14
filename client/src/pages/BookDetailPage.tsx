@@ -1,9 +1,9 @@
 import { useParams, Link, useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { useState, useEffect } from "react";
-import { Star, ShoppingCart, Truck, Shield, RotateCcw, BadgeDollarSign, Minus, Plus, Clock, Pen } from "lucide-react";
+import { Star, ShoppingCart, Truck, Shield, RotateCcw, BadgeDollarSign, Minus, Plus, Clock, Pen, Share2 } from "lucide-react";
 import Breadcrumb from "@/components/Breadcrumb";
-import SEO, { generateBookStructuredData } from "@/components/SEO";
+import SEO, { generateBookStructuredData, generateBreadcrumbStructuredData } from "@/components/SEO";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -13,6 +13,10 @@ import { calculateDeliveryDate } from "@/lib/deliveryUtils";
 import { Book } from "@/types";
 import { useGlobalContext } from "@/contexts/GlobalContext";
 import { useCurrency } from "@/hooks/useCurrency";
+import { extractBookIdFromSlug, generateBookSlug } from "@/lib/slugUtils";
+import BookCarousel from "@/components/BookCarousel";
+import RelatedBooks from "./RealtedBooks";
+import { useBrowsingHistory } from "@/hooks/useBrowsingHistory";
 
 // Image helper function
 const getImageSrc = (imageUrl: string | null | undefined): string => {
@@ -30,7 +34,8 @@ const getImageSrc = (imageUrl: string | null | undefined): string => {
 };
 
 export default function BookDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id: slugOrId } = useParams<{ id: string }>();
+  const bookId = slugOrId ? extractBookIdFromSlug(slugOrId) : null;
   const { addToCart } = useGlobalContext();
   const [, setLocation] = useLocation();
   const { toast } = useToast();
@@ -40,23 +45,91 @@ export default function BookDetailPage() {
   const [shippingCost, setShippingCost] = useState<string>("");
   const { userCurrency, convertPrice, formatAmount } = useCurrency();
   const [expanded, setExpanded] = useState(false);
-
-
-  // Shipping cost logic from BookCard
-  useEffect(() => {
-    if (shipCost !== undefined) {
-      if (shipCost === 0) {
-        setShippingCost("Free Delivery");
-      } else {
-        setShippingCost(formatAmount(shipCost, "USD"));
-      }
-    }
-  }, [shipCost, formatAmount]);
+  const [displayPrice, setDisplayPrice] = useState<string>('');
+  const [displayCostPrice, setDisplayCostPrice] = useState<string>('');
+  const [isConverting, setIsConverting] = useState(false);
 
   const { data: book, isLoading } = useQuery<Book>({
-    queryKey: [`/api/books/${id}`],
-    enabled: !!id,
+    queryKey: [`/api/books/${bookId}`],
+    enabled: !!bookId,
   });
+
+  // Redirect bare numeric IDs (e.g. /books/42) to the slug URL for SEO
+  useEffect(() => {
+    if (book && slugOrId && /^\d+$/.test(slugOrId)) {
+      const correctSlug = generateBookSlug(book.title, book.id);
+      setLocation(`/books/${correctSlug}`, { replace: true });
+    }
+  }, [book, slugOrId, setLocation]);
+
+  // Track browsing history
+  const { trackBookView } = useBrowsingHistory();
+  useEffect(() => {
+    if (book) {
+      trackBookView(book.id, book.categoryId);
+    }
+  }, [book?.id]);
+
+  // Convert price + shipping whenever currency or book changes
+  useEffect(() => {
+    if (!book) return;
+    const run = async () => {
+      setIsConverting(true);
+      try {
+        if (userCurrency !== 'USD') {
+          const converted = await convertPrice(parseFloat(book.price));
+          setDisplayPrice(converted
+            ? formatAmount(converted.convertedAmount, userCurrency)
+            : formatAmount(parseFloat(book.price), 'USD'));
+        } else {
+          setDisplayPrice(formatAmount(parseFloat(book.price), 'USD'));
+        }
+      } catch {
+        setDisplayPrice(formatAmount(parseFloat(book.price), 'USD'));
+      }
+
+      // Cost price — isolated so failures never affect the main price
+      try {
+        if (book.costPrice && parseFloat(book.costPrice) > parseFloat(book.price)) {
+          if (userCurrency !== 'USD') {
+            const convertedCost = await convertPrice(parseFloat(book.costPrice));
+            setDisplayCostPrice(convertedCost
+              ? formatAmount(convertedCost.convertedAmount, userCurrency)
+              : formatAmount(parseFloat(book.costPrice), 'USD'));
+          } else {
+            setDisplayCostPrice(formatAmount(parseFloat(book.costPrice), 'USD'));
+          }
+        } else {
+          setDisplayCostPrice('');
+        }
+      } catch {
+        setDisplayCostPrice('');
+      }
+
+      // Shipping — isolated
+      try {
+        if (shipCost !== undefined) {
+          if (shipCost === 0) {
+            setShippingCost('Free Delivery');
+          } else if (userCurrency !== 'USD') {
+            const convertedShipping = await convertPrice(shipCost);
+            setShippingCost(convertedShipping
+              ? formatAmount(convertedShipping.convertedAmount, userCurrency)
+              : formatAmount(shipCost, 'USD'));
+          } else {
+            setShippingCost(formatAmount(shipCost, 'USD'));
+          }
+        }
+      } catch {
+        if (shipCost !== undefined) {
+          setShippingCost(shipCost === 0 ? 'Free Delivery' : formatAmount(shipCost, 'USD'));
+        }
+      } finally {
+        setIsConverting(false);
+      }
+    };
+    run();
+  }, [book?.price, book?.costPrice, userCurrency, shipCost, convertPrice, formatAmount]);
 
   const handleAddToCart = async () => {
     if (!book) return;
@@ -77,8 +150,24 @@ export default function BookDetailPage() {
   };
 
   const handleBuyNow = async () => {
-    setLocation(`/checkout/buyNow/${id}/${quantity}`);
+    setLocation(`/checkout/buyNow/${book?.id}/${quantity}`);
   }
+
+  const handleShare = async () => {
+    if (!book) return;
+    const slug = generateBookSlug(book.title, book.id);
+    const url = `${window.location.origin}/books/${slug}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: book.title, url });
+      } catch (_) {
+        // user cancelled
+      }
+    } else {
+      await navigator.clipboard.writeText(url);
+      toast({ title: "Link copied!", description: "Book link copied to clipboard." });
+    }
+  };
 
   const getConditionColor = (condition: string) => {
     switch (condition.toLowerCase()) {
@@ -206,9 +295,17 @@ export default function BookDetailPage() {
         description={book.description || `Buy ${book.title} by ${book.author}. ${book.condition} condition. Available now at A2Z BOOKSHOP with fast shipping.`}
         keywords={`${book.title}, ${book.author}, ${book.category?.name || 'books'}, buy books online, ${book.condition} books`}
         image={getImageSrc(book.imageUrl)}
-        url={`https://a2zbookshop.com/book/${book.id}`}
+        url={`https://a2zbookshop.com/books/${generateBookSlug(book.title, book.id)}`}
         type="product"
-        structuredData={generateBookStructuredData(book)}
+        structuredData={[
+          generateBookStructuredData({ ...book, slug: generateBookSlug(book.title, book.id) }),
+          generateBreadcrumbStructuredData([
+            { name: "Home", url: "https://a2zbookshop.com" },
+            { name: "Catalog", url: "https://a2zbookshop.com/catalog" },
+            ...(book.category?.name ? [{ name: book.category.name, url: `https://a2zbookshop.com/catalog?categoryId=${book.category.id}` }] : []),
+            { name: book.title, url: `https://a2zbookshop.com/books/${generateBookSlug(book.title, book.id)}` },
+          ]),
+        ]}
       />
       <div className="container-custom py-8">
         <Breadcrumb
@@ -240,9 +337,19 @@ export default function BookDetailPage() {
           {/* Book Details */}
           <div className="space-y-6">
             <div className="min-w-0">
-              <h1 className="text-xl sm:text-2xl lg:text-3xl font-bookerly font-bold text-base-black mb-1 sm:mb-2 break-words">
-                {book.title}
-              </h1>
+              <div className="flex items-start justify-between gap-3">
+                <h1 className="text-xl sm:text-2xl lg:text-3xl font-bookerly font-bold text-base-black mb-1 sm:mb-2 break-words">
+                  {book.title}
+                </h1>
+                <button
+                  onClick={handleShare}
+                  className="flex-shrink-0 mt-1 p-2 rounded-full bg-gray-100 hover:bg-primary-aqua hover:text-white text-gray-500 transition-colors shadow-sm"
+                  aria-label="Share this book"
+                  title="Share this book"
+                >
+                  <Share2 className="h-5 w-5" />
+                </button>
+              </div>
 
               <p className="text-sm sm:text-base lg:text-xl text-secondary-black mb-3 sm:mb-4 truncate">
                 by {book.author}
@@ -292,10 +399,20 @@ export default function BookDetailPage() {
 
             {/* Price and Stock */}
             <div className="space-y-4">
-              <div className="flex items-center gap-4">
+              <div className="flex items-center gap-4 flex-wrap">
                 <span className="text-3xl font-bold text-primary-aqua">
-                  ${parseFloat(book.price).toFixed(2)}
+                  {isConverting ? '...' : (displayPrice || `$${parseFloat(book.price).toFixed(2)}`)}
                 </span>
+                {displayCostPrice && (
+                  <span className="text-lg text-gray-400 line-through">
+                    {displayCostPrice}
+                  </span>
+                )}
+                {book.costPrice && parseFloat(book.costPrice) > parseFloat(book.price) && (
+                  <span className="text-sm font-bold text-white bg-green-500 px-2 py-1 rounded-md">
+                    {Math.round(((parseFloat(book.costPrice) - parseFloat(book.price)) / parseFloat(book.costPrice)) * 100)}% off
+                  </span>
+                )}
                 {book.stock > 0 && book.stock <= 5 && (
                   <span className="text-sm text-abe-red font-medium">
                     Only {book.stock} left in stock!
@@ -588,6 +705,11 @@ export default function BookDetailPage() {
           </div>
         </div>
       </div>
+
+      {/* Related Books */}
+      <RelatedBooks currentBookId={book.id} categoryId={book.categoryId} author={book.author} />
     </ >
   );
 }
+
+

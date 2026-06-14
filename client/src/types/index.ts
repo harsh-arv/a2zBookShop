@@ -4,12 +4,18 @@ export interface Book {
   author: string;
   isbn?: string;
   categoryId?: number;
+  subCategoryId?: number;
+  categories?: Category[];
   description?: string;
   condition: string;
   binding?: string;
   price: string;
+  costPrice?: string;
+  isHidden?: boolean;
   stock: number;
   imageUrl?: string;
+  imageUrl2?: string;
+  imageUrl3?: string;
   publishedYear?: number;
   publisher?: string;
   pages?: number;
@@ -19,6 +25,9 @@ export interface Book {
   dimensions?: string;
   featured: boolean;
   bestseller: boolean;
+  trending?: boolean;
+  newArrival?: boolean;
+  boxSet?: boolean;
   createdAt: string;
   updatedAt: string;
   category?: Category;
@@ -31,6 +40,17 @@ export interface Category {
   description?: string;
   createdAt: string;
   sort_order?: number;
+  showOnHomepage?: boolean;
+}
+
+export interface SubCategory {
+  id: number;
+  name: string;
+  slug: string;
+  description?: string;
+  categoryId: number;
+  sort_order?: number;
+  createdAt: string;
 }
 
 export interface CartItem {
@@ -84,10 +104,13 @@ export interface Address {
 export interface User {
   id: string;
   email?: string;
+  phone?: string;
   firstName?: string;
   lastName?: string;
   profileImageUrl?: string;
   role?: string;
+  isEmailVerified?: boolean;
+  authProvider?: string;
   createdAt: string;
   updatedAt: string;
 }

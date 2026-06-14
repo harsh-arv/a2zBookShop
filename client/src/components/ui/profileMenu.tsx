@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { useEffect, useState } from "react";
+import { useGlobalContext } from "@/contexts/GlobalContext";
+import { useQueryClient } from "@tanstack/react-query";
 
 const menuItems = [
     { label: "Catalog", icon: List, location: "/catalog" },
@@ -27,11 +29,13 @@ const menuItems = [
 export default function ProfileMenu(user?: any) {
     const [, setLocation] = useLocation();
     const [customerName, setCustomerName] = useState("");
+    const { setIsAuthTransitioning } = useGlobalContext();
+    const queryClient = useQueryClient();
 
     useEffect(() => {
         setCustomerName(user && (user.user.firstName || user.user.lastName)
             ? `${user.user.firstName.charAt(0).toUpperCase()}${user.user.lastName.charAt(0).toUpperCase()}`
-            : "User"); 
+            : "User");
     }, [user]);
 
     return (
@@ -56,7 +60,11 @@ export default function ProfileMenu(user?: any) {
                                 bg-primary-aqua
                                 text-[15px] font-bold text-white"
                         >
-                            {customerName}
+                            {user.user.profileImageUrl ? (
+                                <img src={user.user.profileImageUrl} alt={customerName} className="w-full h-full object-cover" />
+                            ) : (
+                                customerName
+                            )}
                         </AvatarFallback>
                     </Avatar>
                 </button>
@@ -86,7 +94,9 @@ export default function ProfileMenu(user?: any) {
                               hover:bg-primary-aqua hover:text-white focus:bg-primary-aqua
                             focus:text-white
                             "
-                            onClick={() => setLocation(location || "/")}
+                            onSelect={() => {
+                                setTimeout(() => setLocation(location || "/"), 0);
+                            }}
                         >
                             <Icon className="h-4 w-4 md:h-5 md:w-5" />
                             <span>{label}</span>
@@ -103,13 +113,18 @@ export default function ProfileMenu(user?: any) {
                           text-red-600 outline-none hover:text-white
                           hover:bg-red-500 hover:border-red-600
                         "
-                        onClick={async () => {
+                        onSelect={() => {
+                            setTimeout(async () => {
+                            setIsAuthTransitioning(true);
                             try {
                                 await fetch("/api/auth/logout", { method: "POST" });
-                                window.location.href = "/";
-                            } catch (error) {
-                                window.location.href = "/api/logout";
+                            } catch {
+                                // best-effort, proceed regardless
                             }
+                            await queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
+                            setIsAuthTransitioning(false);
+                            setLocation("/");
+                            }, 0);
                         }}
                     >
                         <LogOut className="h-4 w-4 md:h-5 md:w-5" />
