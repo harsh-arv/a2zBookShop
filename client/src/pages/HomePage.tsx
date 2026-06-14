@@ -311,7 +311,9 @@ export default function HomePage() {
   });
 
   const sortedCategories = useMemo(() =>
-    categories.slice().sort((a, b) => {
+    categories
+      .filter(c => c.showOnHomepage !== false)
+      .slice().sort((a, b) => {
       if (a.sort_order != null && b.sort_order != null) return a.sort_order - b.sort_order;
       if (a.sort_order != null) return -1;
       if (b.sort_order != null) return 1;

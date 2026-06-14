@@ -18,7 +18,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useCurrency } from "@/hooks/useCurrency";
 import { useShipping } from "@/hooks/useShipping";
 import { calculateDeliveryDate } from "@/lib/deliveryUtils";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, useQuery } from "@tanstack/react-query";
 import SmallBannerStrip from "@/components/SmallBannerStrip";
 
 
@@ -86,6 +86,8 @@ export default function CartPage() {
   const { userCurrency, convertPrice, formatAmount, exchangeRates } = useCurrency();
   const { shippingCost, shippingRate, isLoading: isShippingLoading } = useShipping();
   const [giftItem, setGiftItem] = useState<any>(null);
+  const { data: giftFeatureData } = useQuery<{ enabled: boolean }>({ queryKey: ["/api/gift-feature-status"] });
+  const giftFeatureEnabled = giftFeatureData?.enabled ?? true;
   const [isUpdating, setIsUpdating] = useState<number | null>(null);
   const [removingItemId, setRemovingItemId] = useState<number | null>(null);
   const [localQuantities, setLocalQuantities] = useState<Record<number, number>>({});
@@ -777,8 +779,8 @@ export default function CartPage() {
               </Card>
             )} */}
 
-            {/* Gift Reminder Banner - Show only if user has books but no gift selected */}
-            {!hasNonGiftBooks && cartItems.length > 0 && (
+            {/* Gift Reminder Banner - Show only if gift feature is enabled and user has books but no gift selected */}
+            {giftFeatureEnabled && !hasNonGiftBooks && cartItems.length > 0 && (
               <Card className="rounded-xl bg-gradient-to-r from-pink-50 via-purple-50 to-blue-50 border-2 border-purple-300 shadow-lg animate-in fade-in slide-in-from-bottom-4 duration-500">
                 <CardContent className="p-4 sm:p-6">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">

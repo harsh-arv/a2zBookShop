@@ -124,7 +124,14 @@
 }
 
 /* Global mobile fixes */
-html, body {
+html {
+  overflow: hidden; /* html never scrolls — no html scrollbar, ever */
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  overflow-y: auto;   /* body is the ONE and only scroll container */
   overflow-x: hidden;
   width: 100%;
   height: 100%;
@@ -143,7 +150,10 @@ html, body {
 /* Mobile Optimizations */
 @media (max-width: 768px) {
   /* Fix viewport and prevent horizontal scroll */
-  html, body, #root {
+  html {
+    max-width: 100vw; /* overflow: hidden already set globally */
+  }
+  body, #root {
     width: 100%;
     overflow-x: hidden;
     max-width: 100vw;
@@ -247,7 +257,6 @@ html, body {
   
   /* Better button spacing */
   .flex {
-    flex-wrap: wrap;
     gap: 0.5rem;
   }
   
@@ -745,6 +754,24 @@ button:active, .button:active {
 }
 .animate-rotate-bounce {
   animation: rotateBounce 1.2s cubic-bezier(.68,-0.55,.27,1.55) both;
+}
+
+/* Swipe hint gesture animation for BookCarousel */
+@keyframes swipeHint {
+  0%   { transform: translateX(60px); opacity: 0; }
+  15%  { opacity: 1; }
+  75%  { opacity: 1; }
+  100% { transform: translateX(-60px); opacity: 0; }
+}
+@keyframes swipeHintRipple {
+  0%   { transform: scale(0.6); opacity: 0.8; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+.swipe-hint-finger {
+  animation: swipeHint 1.4s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+.swipe-hint-ripple {
+  animation: swipeHintRipple 1.4s ease-out infinite;
 }
 
 

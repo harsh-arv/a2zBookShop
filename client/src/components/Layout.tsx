@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import Footer from "@/components/Footer";
 import Header from "@/components/Header";
-import SubHeader from "@/components/SubHeader";
 import PreHeader from "./PreHeader";
 import CategoryHeader from "./CategoryHeader";
 interface LayoutProps {
@@ -11,11 +10,29 @@ interface LayoutProps {
 
 const PRE_HEADER_HEIGHT = 36;
 
+// Margin values per breakpoint (px)
+// mobile  = no PreHeader (hidden on <sm), shorter header
+// desktop = PreHeader + taller header
+const MARGIN = {
+  mobile:  { base: 120, withCategory: 190 },
+  desktop: { base: 120, withCategory: 120 },
+};
+
 export default function Layout({ children }: LayoutProps) {
   const [location] = useLocation();
   const isAdminRoute = location.startsWith("/admin");
   const [preHeaderVisible, setPreHeaderVisible] = useState(true);
   const lastScrollY = useRef(0);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const handler = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
 
   useEffect(() => {
     const handle = () => {
@@ -37,6 +54,8 @@ export default function Layout({ children }: LayoutProps) {
 
   const headerOffset = preHeaderVisible ? 0 : PRE_HEADER_HEIGHT;
   const showCategoryHeader = location === "/" || location === "/catalog";
+  const bp = isDesktop ? MARGIN.desktop : MARGIN.mobile;
+  const baseMargin = showCategoryHeader ? bp.withCategory : bp.base;
 
   return (
     <div className="min-h-screen bg-background flex flex-col">
@@ -49,13 +68,12 @@ export default function Layout({ children }: LayoutProps) {
       >
         <PreHeader/>
         <Header />
-        <SubHeader />
       </div>
       {showCategoryHeader && <CategoryHeader />}
       <main
         className="flex-1 px-4 sm:px-8 pb-12"
         style={{
-          marginTop: `calc(${136 + 64}px - ${headerOffset}px)`,
+          marginTop: `calc(${baseMargin}px - ${headerOffset}px)`,
           transition: 'margin-top 0.3s ease-in-out',
         }}
       >

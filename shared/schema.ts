@@ -65,7 +65,8 @@ export const categories = pgTable("categories", {
   slug: varchar("slug", { length: 100 }).notNull().unique(),
   description: text("description"),
   createdAt: timestamp("created_at").defaultNow(),
-  sort_order: integer("sort_order")
+  sort_order: integer("sort_order"),
+  showOnHomepage: boolean("show_on_homepage").default(true),
 });
 
 // Subcategories table (children of a category)
@@ -194,6 +195,7 @@ export const storeSettings = pgTable("store_settings", {
   storePhone: varchar("store_phone", { length: 50 }),
   currency: varchar("currency", { length: 10 }).default("EUR").notNull(),
   storeAddress: text("store_address"),
+  giftFeatureEnabled: boolean("gift_feature_enabled").default(true).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });

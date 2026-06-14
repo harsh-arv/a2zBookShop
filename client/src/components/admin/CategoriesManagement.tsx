@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plus, Edit, Trash2, Tag, Hash, AlignLeft, ArrowUpDown, Loader2, FolderOpen, X, ChevronDown, ChevronRight, Layers } from "lucide-react";
+import { Plus, Edit, Trash2, Tag, Hash, AlignLeft, ArrowUpDown, Loader2, FolderOpen, X, ChevronDown, ChevronRight, Layers, Eye, EyeOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -264,6 +264,18 @@ export default function CategoriesManagement() {
         },
     });
 
+    const toggleHomepageMutation = useMutation({
+        mutationFn: async ({ id, showOnHomepage }: { id: number; showOnHomepage: boolean }) => {
+            await apiRequest("POST", "/api/toggleCategoryHomepage", { id, showOnHomepage });
+        },
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: ["/api/categories"] });
+        },
+        onError: (error) => {
+            toast({ title: "Error", description: error instanceof Error ? error.message : "Failed to update category", variant: "destructive" });
+        },
+    });
+
     // ── Subcategory mutations ──
     const createSubCategoryMutation = useMutation({
         mutationFn: async (data: SubCategoryForm) => {
@@ -485,6 +497,21 @@ export default function CategoriesManagement() {
                                             className="flex items-center gap-1.5 shrink-0"
                                             onClick={e => e.stopPropagation()}
                                         >
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => toggleHomepageMutation.mutate({ id: category.id, showOnHomepage: !(category.showOnHomepage ?? true) })}
+                                                disabled={toggleHomepageMutation.isPending}
+                                                title={category.showOnHomepage === false ? "Hidden from homepage — click to show" : "Visible on homepage — click to hide"}
+                                                className={`h-7 px-2 text-xs rounded-lg gap-1 ${category.showOnHomepage === false ? "border-gray-200 text-gray-400 hover:bg-gray-50 hover:border-gray-400" : "border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:border-emerald-400"}`}
+                                            >
+                                                {toggleHomepageMutation.isPending
+                                                    ? <Loader2 className="h-3 w-3 animate-spin" />
+                                                    : category.showOnHomepage === false
+                                                        ? <><EyeOff className="h-3 w-3" /><span className="hidden sm:inline">Homepage</span></>
+                                                        : <><Eye className="h-3 w-3" /><span className="hidden sm:inline">Homepage</span></>
+                                                }
+                                            </Button>
                                             <Button
                                                 variant="outline"
                                                 size="sm"

@@ -44,7 +44,7 @@ export default function CategoryHeader() {
   );
 
   return (
-    <div className="fixed left-0 right-0 z-30 bg-red-600 top-[136px] md:top-[154px] overflow-hidden marquee-container">
+    <div className="fixed left-0 right-0 z-30 bg-red-600 top-[122px] md:top-[100px] overflow-hidden marquee-container">
       <div className="animate-marquee">
         {loopItems.map((item, i) => renderItem(item, i))}
       </div>

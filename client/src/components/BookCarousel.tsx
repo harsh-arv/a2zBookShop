@@ -1,8 +1,11 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import BookCard from "@/components/BookCard";
 import { Book } from "@/types";
+
+// Module-level flag: resets on every full page refresh
+let _swipeHintDone = false;
 
 interface BookCarouselProps {
     books: Book[];
@@ -34,6 +37,22 @@ const BookCarousel: React.FC<BookCarouselProps> = ({
     const currentSlide = isControlled ? externalSlide : internalSlide;
     const setCurrentSlide = isControlled ? onSlideChange : setInternalSlide;
     const maxSlide = Math.max(0, books.length - VISIBLE_CARDS);
+
+    // Swipe hint: show once per page load (module-level flag resets on refresh)
+    const [showSwipeHint, setShowSwipeHint] = useState(false);
+    useEffect(() => {
+        if (!_swipeHintDone) {
+            _swipeHintDone = true;
+            const t = setTimeout(() => setShowSwipeHint(true), 700);
+            return () => clearTimeout(t);
+        }
+    }, []);
+    useEffect(() => {
+        if (showSwipeHint) {
+            const t = setTimeout(() => setShowSwipeHint(false), 2400);
+            return () => clearTimeout(t);
+        }
+    }, [showSwipeHint]);
 
     const handlePrevious = () => {
         setCurrentSlide(Math.max(currentSlide - 1, 0));
@@ -112,21 +131,46 @@ const BookCarousel: React.FC<BookCarouselProps> = ({
         <>
             {books.length > 0 ? (
                 <>
-                    {/* Mobile horizontal scroll */}
-                    <div
-                        className="md:hidden w-[90vw] carousel-scroll-container overflow-x-auto scroll-smooth pb-4 pl-4 pr-2 snap-x snap-proximity"
-                        style={{
-                            touchAction: 'pan-x pan-y',
-                            WebkitOverflowScrolling: 'touch'
-                        }}
-                    >
-                        <div className="flex gap-4 w-max">
-                            {books.map((book) => (
-                                <div key={book.id} className="flex-none w-[170px] snap-start">
-                                    <BookCard book={book} />
-                                </div>
-                            ))}
+                    {/* Mobile horizontal scroll — wrapper needed so overlay isn't clipped by overflow-x-auto */}
+                    <div className="md:hidden relative">
+                        <div
+                            className="w-[90vw] carousel-scroll-container overflow-x-auto scroll-smooth pb-4 pl-4 pr-2 snap-x snap-proximity"
+                            style={{
+                                touchAction: 'pan-x pan-y',
+                                WebkitOverflowScrolling: 'touch'
+                            }}
+                        >
+                            <div className="flex gap-4 w-max">
+                                {books.map((book) => (
+                                    <div key={book.id} className="flex-none w-[170px] snap-start">
+                                        <BookCard book={book} />
+                                    </div>
+                                ))}
+                            </div>
                         </div>
+
+                        {/* Swipe hint gesture overlay — outside overflow div so it's not clipped */}
+                        {showSwipeHint && (
+                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
+                                <div className="swipe-hint-finger relative flex items-center justify-center">
+                                    {/* Ripple ring */}
+                                    <span className="swipe-hint-ripple absolute w-12 h-12 rounded-full border-2 border-white/80" />
+                                    {/* Arrow circle */}
+                                    <svg
+                                        width="42" height="42" viewBox="0 0 42 42" fill="none"
+                                        xmlns="http://www.w3.org/2000/svg"
+                                        className="drop-shadow-xl"
+                                    >
+                                        <circle cx="21" cy="21" r="20" fill="rgba(0,0,0,0.55)" />
+                                        <path d="M13 21h16M23 15l7 6-7 6" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
+                                    </svg>
+                                    {/* "Swipe" label */}
+                                    <span className="ml-2 text-white text-xs font-semibold bg-black/50 rounded-full px-2.5 py-1 whitespace-nowrap shadow">
+                                        swipe
+                                    </span>
+                                </div>
+                            </div>
+                        )}
                     </div>
 
                     {/* Desktop carousel with navigation */}

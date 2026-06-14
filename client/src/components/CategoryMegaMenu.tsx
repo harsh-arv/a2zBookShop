@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronUp, ChevronDown, Loader2 } from "lucide-react";
+import { ChevronUp, ChevronDown } from "lucide-react";
 import { generateBookSlug } from "@/lib/slugUtils";
 import type { Book, Category, SubCategory } from "@/types";
 
 interface CategoryMegaMenuProps {
   /** Called after a category or subcategory is selected (e.g. to close the menu). */
   onNavigate?: () => void;
+  /** Render in mobile-friendly single-column stacked layout */
+  mobile?: boolean;
 }
 
 const BOOKS_PER_PAGE = 1;
@@ -21,23 +23,25 @@ const BOOKS_PER_PAGE = 1;
  *  • Left  — category + subcategory grid
  *  • Right — featured book covers vertical carousel
  */
-export default function CategoryMegaMenu({ onNavigate }: CategoryMegaMenuProps) {
+export default function CategoryMegaMenu({ onNavigate, mobile = false }: CategoryMegaMenuProps) {
   const [, setLocation] = useLocation();
   const [carouselIndex, setCarouselIndex] = useState(0);
   const [resetKey, setResetKey] = useState(0);
 
-  const { data: categories = [], isLoading } = useQuery<Category[]>({
+  const { data: categories = [], isLoading: loadingCategories } = useQuery<Category[]>({
     queryKey: ["/api/categories"],
   });
 
-  const { data: allSubCategories = [] } = useQuery<SubCategory[]>({
+  const { data: allSubCategories = [], isLoading: loadingSubCategories } = useQuery<SubCategory[]>({
     queryKey: ["/api/subcategories"],
   });
 
-  const { data: featuredData } = useQuery<{ books: Book[] }>({ 
+  const { data: featuredData, isLoading: loadingFeatured } = useQuery<{ books: Book[] }>({
     queryKey: ["/api/books?featured=true&limit=10"],
   });
   const featuredBooks = featuredData?.books ?? [];
+
+  const isLoading = loadingCategories || loadingSubCategories || loadingFeatured;
 
   // Auto-advance every 5 s; resets when user manually navigates (resetKey bump)
   useEffect(() => {
@@ -97,16 +101,120 @@ export default function CategoryMegaMenu({ onNavigate }: CategoryMegaMenuProps) 
 
 
   if (isLoading) {
+    // Mobile skeleton
+    if (mobile) {
+      return (
+        <div className="animate-pulse space-y-3 px-1">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="space-y-2">
+              <div className="h-4 bg-gray-200 rounded w-1/2" />
+              <div className="h-3 bg-gray-100 rounded w-2/3 ml-4" />
+              <div className="h-3 bg-gray-100 rounded w-1/2 ml-4" />
+            </div>
+          ))}
+        </div>
+      );
+    }
     return (
-      <div className="flex items-center justify-center gap-2 py-16 text-gray-500">
-        <Loader2 className="h-5 w-5 animate-spin" />
-        <span className="text-sm">Loading categories…</span>
+      <div className="flex gap-6 h-[360px] animate-pulse">
+        {/* Left skeleton — mirrors the category grid */}
+        <div className="flex-1 min-w-0 flex flex-col gap-3">
+          {/* header row */}
+          <div className="flex items-center justify-between flex-shrink-0">
+            <div className="h-3 w-28 rounded bg-gray-200" />
+            <div className="h-3 w-24 rounded bg-gray-200" />
+          </div>
+          {/* grid of fake category columns */}
+          <div className="flex-1 overflow-hidden">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-8 gap-y-6">
+              {Array.from({ length: 15 }).map((_, colIdx) => (
+                <div key={colIdx} className="min-w-0 space-y-2">
+                  {/* category heading — matches text-base */}
+                  <div className="h-4 w-full rounded bg-gray-200 mb-3" />
+                  {/* subcategory lines — matches text-sm */}
+                  {Array.from({ length: 4 }).map((_, rowIdx) => (
+                    <div
+                      key={rowIdx}
+                      className="h-3 rounded bg-gray-100"
+                      style={{ width: `${70 + ((colIdx * 3 + rowIdx * 7) % 25)}%` }}
+                    />
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Right skeleton — mirrors the featured panel */}
+        <div className="w-[20%] flex-shrink-0 border-l border-gray-100 pl-5 flex flex-col gap-2">
+          {/* "Featured" label */}
+          <div className="h-2.5 w-14 rounded bg-gray-200 flex-shrink-0" />
+          {/* up arrow placeholder */}
+          <div className="h-6 w-6 rounded bg-gray-100 mx-auto flex-shrink-0" />
+          {/* book cover */}
+          <div className="flex-1 min-h-0 rounded bg-gray-200" />
+          {/* title lines */}
+          <div className="flex-shrink-0 space-y-1.5">
+            <div className="h-2.5 w-full rounded bg-gray-200" />
+            <div className="h-2.5 w-3/4 rounded bg-gray-200" />
+            <div className="h-2 w-1/2 rounded bg-gray-100 mt-0.5" />
+          </div>
+          {/* dot indicators */}
+          <div className="flex justify-center gap-1 flex-shrink-0">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className={`h-1.5 rounded-full bg-gray-200 ${i === 0 ? "w-4" : "w-1.5"}`} />
+            ))}
+          </div>
+          {/* down arrow placeholder */}
+          <div className="h-6 w-6 rounded bg-gray-100 mx-auto flex-shrink-0" />
+        </div>
       </div>
     );
   }
 
   if (sortedCategories.length === 0) {
     return <div className="py-16 text-center text-sm text-gray-500">No categories available.</div>;
+  }
+
+  // ── Mobile layout: single-column list with subcategories inline ──
+  if (mobile) {
+    return (
+      <div className="space-y-0">
+        <div className="flex items-center justify-between mb-3">
+          <p className="text-xs uppercase tracking-widest text-gray-400 font-semibold">All Categories</p>
+          <button type="button" onClick={goToCatalog} className="text-sm font-medium text-primary-aqua hover:underline">
+            Browse all books
+          </button>
+        </div>
+        {visibleCategories.map(({ category, subs }) => (
+          <div key={category.id}>
+            <button
+              type="button"
+              onClick={() => goToCategory(category.id)}
+              className="group/cat w-full text-left text-sm font-semibold text-gray-900 hover:text-primary-aqua transition-colors py-2 px-1 flex items-center gap-1 border-b border-gray-100"
+            >
+              <span className="flex-1 truncate">{category.name}</span>
+              <span className="text-primary-aqua text-xs opacity-0 group-hover/cat:opacity-100 transition-opacity">›</span>
+            </button>
+            {subs.length > 0 && (
+              <div className="pl-4 border-l-2 border-gray-100 ml-1 space-y-0.5 py-1">
+                {subs.map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => goToSubcategory(category.id, sub.id)}
+                    className="group/sub flex items-center gap-1 w-full text-left text-sm text-gray-500 hover:text-primary-aqua transition-colors py-1 px-1 rounded hover:bg-primary-aqua/5 truncate"
+                  >
+                    <span className="w-0 overflow-hidden group-hover/sub:w-2.5 transition-all duration-150 text-primary-aqua opacity-0 group-hover/sub:opacity-100 flex-shrink-0">›</span>
+                    <span className="truncate flex-1">{sub.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
   }
 
   return (
@@ -116,11 +224,11 @@ export default function CategoryMegaMenu({ onNavigate }: CategoryMegaMenuProps) 
       <div className="flex-1 min-w-0 flex flex-col gap-3">
         {/* header */}
         <div className="flex items-center justify-between flex-shrink-0">
-          <p className="text-[10px] uppercase tracking-widest text-gray-400 font-semibold">All Categories</p>
+          <p className="text-xs uppercase tracking-widest text-gray-400 font-semibold">All Categories</p>
           <button
             type="button"
             onClick={goToCatalog}
-            className="text-xs font-medium text-primary-aqua hover:underline"
+            className="text-sm font-medium text-primary-aqua hover:underline"
           >
             Browse all books
           </button>
@@ -133,20 +241,22 @@ export default function CategoryMegaMenu({ onNavigate }: CategoryMegaMenuProps) 
                 <button
                   type="button"
                   onClick={() => goToCategory(category.id)}
-                  className="w-full text-left text-sm font-semibold text-gray-900 hover:text-primary-aqua transition-colors truncate mb-2 pb-1.5 border-b border-gray-100"
+                  className="group/cat w-full text-left text-base font-semibold text-gray-900 hover:text-primary-aqua transition-all duration-200 truncate mb-2 pb-1.5 border-b border-gray-100 hover:border-primary-aqua/40 flex items-center gap-1"
                 >
-                  {category.name}
+                  <span className="flex-1 truncate transition-transform duration-200 group-hover/cat:translate-x-0.5">{category.name}</span>
+                  <span className="opacity-0 group-hover/cat:opacity-100 transition-opacity duration-200 text-primary-aqua text-xs">›</span>
                 </button>
-                <div className="space-y-1">
-                  {subs.length === 0 && <span className="text-xs text-gray-300">—</span>}
+                <div className="space-y-0.5 pl-2 border-l-2 border-gray-100">
+                  {subs.length === 0 && <span className="text-sm text-gray-300 italic">No subcategories</span>}
                   {subs.map((sub) => (
                     <button
                       key={sub.id}
                       type="button"
                       onClick={() => goToSubcategory(category.id, sub.id)}
-                      className="block w-full text-left text-xs text-gray-500 hover:text-primary-aqua transition-colors py-0.5 truncate"
+                      className="group/sub flex items-center gap-1 w-full text-left text-sm text-gray-500 hover:text-primary-aqua transition-all duration-150 py-0.5 px-1 rounded hover:bg-primary-aqua/8 truncate"
                     >
-                      {sub.name}
+                      <span className="w-0 overflow-hidden group-hover/sub:w-2.5 transition-all duration-150 text-primary-aqua opacity-0 group-hover/sub:opacity-100 flex-shrink-0">›</span>
+                      <span className="truncate flex-1 transition-transform duration-150 group-hover/sub:translate-x-0.5">{sub.name}</span>
                     </button>
                   ))}
                 </div>

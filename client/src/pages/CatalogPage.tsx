@@ -9,6 +9,8 @@ import SEO from "@/components/SEO";
 import { Button } from "@/components/ui/button";
 import { Book, Category, SubCategory } from "@/types";
 import { ArrowLeft, ArrowRight, Filter } from "lucide-react";
+import { useCurrency } from "@/hooks/useCurrency";
+import { SUPPORTED_CURRENCIES } from "@/lib/currencyUtils";
 
 interface BooksResponse {
   books: Book[];
@@ -25,14 +27,68 @@ export default function CatalogPage() {
   const selectedCategories = params.get('categoryId') ? [params.get('categoryId')!] : [];
   const selectedSubCategories = params.get('subCategoryId') ? [params.get('subCategoryId')!] : [];
   const selectedConditions = params.get('condition')  ? [params.get('condition')!]  : [];
+  const TAG_KEYS = ['bestseller', 'trending', 'newArrival', 'featured', 'boxSet'] as const;
+  const selectedTags = TAG_KEYS.filter(k => params.get(k) === 'true');
   const minPrice           = params.get('minPrice')   || '';
   const maxPrice           = params.get('maxPrice')   || '';
   const sortBy             = params.get('sortBy')     || 'createdAt';
   const sortOrder          = params.get('sortOrder')  || 'desc';
+  const urlCoupon          = params.get('coupon')     || '';
+
+  // Capture coupon from URL → localStorage, then remove it from the URL
+  useEffect(() => {
+    if (urlCoupon) {
+      localStorage.setItem('pendingCoupon', urlCoupon.toUpperCase());
+      const next = new URLSearchParams(searchParams);
+      next.delete('coupon');
+      const qs = next.toString();
+      setLocation('/catalog' + (qs ? '?' + qs : ''), { replace: true });
+    }
+  }, [urlCoupon]);
+
+  // Show the coupon notice as long as localStorage has one
+  const [savedCoupon, setSavedCoupon] = useState<string>(() => localStorage.getItem('pendingCoupon') || '');
+  const [couponInfo, setCouponInfo] = useState<{ minimumOrderAmount: number; discountType: string; discountValue: string; description?: string | null; maximumDiscountAmount?: number | null } | null>(() => {
+    const stored = localStorage.getItem('pendingCouponInfo');
+    return stored ? JSON.parse(stored) : null;
+  });
+  useEffect(() => {
+    // Refresh whenever we save a new one
+    if (urlCoupon) setSavedCoupon(urlCoupon.toUpperCase());
+  }, [urlCoupon]);
+
+  // Fetch coupon details when we have a saved coupon code
+  useEffect(() => {
+    const code = savedCoupon || localStorage.getItem('pendingCoupon');
+    if (!code) return;
+    fetch(`/api/coupons/info/${encodeURIComponent(code)}`)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data) {
+          setCouponInfo(data);
+          localStorage.setItem('pendingCouponInfo', JSON.stringify(data));
+          // Auto-apply minPrice filter based on minimum order amount
+          if (data.minimumOrderAmount > 0 && !params.get('minPrice')) {
+            updateParams({ minPrice: String(data.minimumOrderAmount) });
+          }
+        }
+      })
+      .catch(() => {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedCoupon]);
 
   const [currentPage, setCurrentPage] = useState(1);
   const [showFilters, setShowFilters] = useState(false);
   const itemsPerPage = 15;
+
+  // Currency for price display in the active filter banner
+  const { userCurrency, exchangeRates } = useCurrency();
+  const currencySymbol = SUPPORTED_CURRENCIES.find(c => c.code === userCurrency)?.symbol ?? '$';
+  const usdToDisplay = (usdVal: string): string => {
+    if (!usdVal || userCurrency === 'USD' || !exchangeRates) return usdVal;
+    const rate = exchangeRates[userCurrency] ?? 1;
+    return Math.round(Number(usdVal) * rate).toLocaleString();
+  };
 
   // Reset to page 1 whenever the filter params change
   useEffect(() => { setCurrentPage(1); }, [searchParams]);
@@ -51,6 +107,7 @@ export default function CatalogPage() {
 
   // Build query params for the API directly from the URL string
   const queryParams = new URLSearchParams(searchParams);
+  queryParams.delete('coupon'); // coupon is not an API filter
   if (!queryParams.has('sortBy'))    queryParams.set('sortBy', 'createdAt');
   if (!queryParams.has('sortOrder')) queryParams.set('sortOrder', 'desc');
   queryParams.set('limit',  itemsPerPage.toString());
@@ -102,6 +159,22 @@ export default function CatalogPage() {
 
   const handleConditionChange = (condition: string, checked: boolean) => {
     updateParams({ condition: checked ? condition : null });
+  };
+
+  const handleTagChange = (tag: string, checked: boolean) => {
+    updateParams({ [tag]: checked ? 'true' : null });
+  };
+
+  const handleApplyFilters = ({ categories, subcategories, conditions: conds, tags, minPrice: min, maxPrice: max }: import('@/components/FiltersSidebar').AppliedFilters) => {
+    const TAG_KEYS = ['bestseller', 'trending', 'newArrival', 'featured', 'boxSet'];
+    updateParams({
+      categoryId:    categories[0]    ?? null,
+      subCategoryId: subcategories[0] ?? null,
+      condition:     conds[0]         ?? null,
+      minPrice:      min              || null,
+      maxPrice:      max              || null,
+      ...Object.fromEntries(TAG_KEYS.map(k => [k, tags.includes(k) ? 'true' : null])),
+    });
   };
 
   const handleSortChange = (value: string) => {
@@ -180,6 +253,41 @@ export default function CatalogPage() {
       <div className="container-custom">
         <Breadcrumb items={[{ label: "Catalog" }]} />
 
+        {/* Coupon notice — shown when a coupon is saved in session */}
+        {savedCoupon && (
+          <div className="mb-4 flex items-center gap-2 px-4 py-2.5 bg-green-50 border border-green-200 rounded-xl text-sm text-green-800">
+            <span className="text-base">🎟️</span>
+            <span>
+              Coupon <strong>{savedCoupon}</strong>
+              {couponInfo && (
+                <>
+                  {' — '}
+                  {couponInfo.discountType === 'percentage'
+                    ? `${couponInfo.discountValue}% off`
+                    : `₹${couponInfo.discountValue} off`}
+                  {couponInfo.minimumOrderAmount > 0 && ` on orders above ₹${couponInfo.minimumOrderAmount}`}
+                </>
+              )}
+              {' '}saved — will be auto-applied at checkout.
+            </span>
+            <button
+              onClick={() => {
+                localStorage.removeItem('pendingCoupon');
+                localStorage.removeItem('pendingCouponInfo');
+                setSavedCoupon('');
+                setCouponInfo(null);
+                if (params.get('minPrice') && couponInfo?.minimumOrderAmount &&
+                    params.get('minPrice') === String(couponInfo.minimumOrderAmount)) {
+                  updateParams({ minPrice: null });
+                }
+              }}
+              className="ml-auto text-xs underline underline-offset-2 hover:text-green-900"
+            >
+              Remove
+            </button>
+          </div>
+        )}
+
         {/* Active filter banner — shown when arriving via banner/category/subcategory links */}
         {(() => {
           const labels: string[] = [];
@@ -196,14 +304,23 @@ export default function CatalogPage() {
           if (params.get('minPrice') || params.get('maxPrice')) {
             const min = params.get('minPrice') || '0';
             const max = params.get('maxPrice');
-            labels.push(max ? `Price: ₹${min} – ₹${max}` : `Price: from ₹${min}`);
+            labels.push(max
+              ? `Price: ${currencySymbol}${usdToDisplay(min)} – ${currencySymbol}${usdToDisplay(max)}`
+              : `Price: from ${currencySymbol}${usdToDisplay(min)}`);
           }
           if (!labels.length) return null;
           return (
-            <div className="mb-4 flex items-center gap-2 px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
-              <span className="font-semibold">Showing:</span>
-              <span>{labels.join(' · ')}</span>
-              <button onClick={clearFilters} className="ml-auto text-xs underline underline-offset-2 hover:text-amber-900">Clear</button>
+            <div className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
+              <span className="font-semibold shrink-0">Showing:</span>
+              <span className="flex flex-wrap gap-x-1">
+                {labels.map((l, i) => (
+                  <span key={i} className="whitespace-nowrap">
+                    {i > 0 && <span className="text-amber-400 mx-0.5">·</span>}
+                    {l}
+                  </span>
+                ))}
+              </span>
+              <button onClick={clearFilters} className="ml-auto shrink-0 text-xs underline underline-offset-2 hover:text-amber-900">Clear</button>
             </div>
           );
         })()}
@@ -214,19 +331,15 @@ export default function CatalogPage() {
           onToggleFilters={() => setShowFilters(!showFilters)}
           categories={categories}
           selectedCategories={selectedCategories}
-          onCategoryChange={handleCategoryChange}
           subcategories={subcategories}
           selectedSubCategories={selectedSubCategories}
-          onSubCategoryChange={handleSubCategoryChange}
           minPrice={minPrice}
           maxPrice={maxPrice}
-          onMinPriceChange={(value) => updateParams({ minPrice: value || null })}
-          onMaxPriceChange={(value) => updateParams({ maxPrice: value || null })}
           conditions={conditions}
           selectedConditions={selectedConditions}
-          onConditionChange={handleConditionChange}
+          selectedTags={selectedTags}
           onClearFilters={clearFilters}
-          onApplyFilters={() => {}}
+          onApplyFilters={handleApplyFilters}
         />
 
 

@@ -287,13 +287,15 @@ function parseUrlToLinkState(url: string) {
     if (!url) return empty;
     try {
         const u = new URL(url, "http://x");
-        if (u.pathname === "/catalog") {
+        if (u.pathname === "/catalog" || u.pathname === "/books") {
             const search     = u.searchParams.get("search") || "";
             const categoryId = u.searchParams.get("categoryId") || "";
             const minPrice   = u.searchParams.get("minPrice") || "";
             const maxPrice   = u.searchParams.get("maxPrice") || "";
+            const couponCode = u.searchParams.get("coupon") || "";
             const tags: Record<string, boolean> = {};
             TAG_OPTIONS.forEach(t => { if (u.searchParams.get(t.key) === "true") tags[t.key] = true; });
+            if (couponCode) return { ...empty, type: "coupon" as BannerLinkType, couponCode };
             if (search)     return { ...empty, type: "search"   as BannerLinkType, search };
             if (categoryId) return { ...empty, type: "category" as BannerLinkType, categoryId };
             if (Object.keys(tags).length) return { ...empty, type: "tag" as BannerLinkType, tags };
@@ -373,7 +375,7 @@ function BannerLinkBuilder({ value, onChange }: BannerLinkBuilderProps) {
                 url = p.toString() ? `/catalog?${p.toString()}` : "";
                 break;
             }
-            case "coupon": url = couponCode ? `/checkout?coupon=${encodeURIComponent(couponCode)}` : ""; break;
+            case "coupon": url = couponCode ? `/catalog?coupon=${encodeURIComponent(couponCode)}` : ""; break;
             case "custom":  url = customUrl; break;
         }
         lastBuiltUrl.current = url;
@@ -399,7 +401,7 @@ function BannerLinkBuilder({ value, onChange }: BannerLinkBuilderProps) {
                 <option value="search">Search for specific books / publisher</option>
                 <option value="tag">Collection — Bestsellers / New Arrivals / Trending…</option>
                 <option value="price">Books in a Price Range</option>
-                <option value="coupon">Coupon Code Offer (pre-fills coupon at checkout)</option>
+                <option value="coupon">Coupon Code Offer (saved while browsing, applied at checkout)</option>
                 <option value="custom">Custom URL</option>
             </select>
 
@@ -487,7 +489,7 @@ function BannerLinkBuilder({ value, onChange }: BannerLinkBuilderProps) {
                             </option>
                         ))}
                     </select>
-                    <p className="text-xs text-slate-400 mt-1">User lands on the cart page with this coupon pre-applied.</p>
+                    <p className="text-xs text-slate-400 mt-1">User browses the catalog with a coupon banner — the code is saved automatically and pre-filled at checkout.</p>
                 </div>
             )}
 
@@ -498,7 +500,7 @@ function BannerLinkBuilder({ value, onChange }: BannerLinkBuilderProps) {
                     <Input
                         value={customUrl}
                         onChange={e => setCustomUrl(e.target.value)}
-                        placeholder="/books?search=...  or  /books?categoryId=5"
+                        placeholder="/catalog?search=...  or  /catalog?categoryId=5"
                         className="text-sm font-mono mt-1"
                     />
                 </div>
